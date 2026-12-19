@@ -1,0 +1,5 @@
+Multi-boot mode embeds unmodified boot files from Ventoy 1.1.19
+(boot.img, core.img.xz, ventoy.disk.img.xz).
+Ventoy is free software licensed under GNU GPL v3.0.
+Source: https://github.com/ventoy/Ventoy
+License: https://www.gnu.org/licenses/gpl-3.0.html

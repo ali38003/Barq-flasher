@@ -1,0 +1,28 @@
+# Signing keys and secrets — never commit
+*.keystore
+*.jks
+*.pem
+*.key
+keystore.properties
+local.properties
+.env
+
+# Build output
+build/
+out/
+*.apk
+*.aab
+*.dex
+*.class
+
+# Binary assets fetched separately (see README)
+libs/*.jar
+assets/ventoy/*.img
+assets/ventoy/*.xz
+res/mipmap-*/ic_launcher*.png
+res/drawable/ic_stat.png
+
+# Editor / OS
+.idea/
+*.iml
+.DS_Store
