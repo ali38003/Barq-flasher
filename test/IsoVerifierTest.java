@@ -14,13 +14,17 @@ public class IsoVerifierTest {
         Disk(int sector) { this.sector = sector; }
         public int blockSize() { return sector; }
         public long totalBlocks() { return 320L * 1024 * 1024 / sector; }
+        private int address(long lba) {
+            // Map the last 33 sectors to the unused end of the memory fixture.
+            if (lba >= totalBlocks()-33) return bytes.length-(int)(totalBlocks()-lba)*sector;
+            if (lba < 0 || lba*sector >= bytes.length-33*sector) throw new AssertionError("unmapped sector");
+            return (int)lba*sector;
+        }
         public void write(long lba, byte[] data, int off, int len) {
-            // The GPT backup sits outside the test data region.
-            if (lba * sector < bytes.length)
-                System.arraycopy(data, off, bytes, (int)lba * sector, len);
+            System.arraycopy(data, off, bytes, address(lba), len);
         }
         public void read(long lba, byte[] data, int off, int len) {
-            System.arraycopy(bytes, (int)lba * sector, data, off, len);
+            System.arraycopy(bytes, address(lba), data, off, len);
         }
         public void sync() {}
         public String displayName() { return "memory"; }
@@ -73,12 +77,40 @@ public class IsoVerifierTest {
         }
     }
 
+    private static void damagedMetadata(String expected) throws Exception {
+        Disk disk = new Disk(512);
+        boolean gpt = expected.startsWith("GPT");
+        Fat32.Layout layout = Fat32.format(disk, gpt, "TEST", 0, null);
+        new Fat32.Writer(disk, layout).finish();
+        int firstFat = (int)(layout.partStart + layout.reserved) * 512;
+        int secondFat = firstFat + (int)layout.fatSize * 512;
+        if (expected.equals("MBR partition")) disk.bytes[454] ^= 1;
+        if (expected.equals("GPT header checksum")) disk.bytes[512+56] ^= 1;
+        if (expected.equals("GPT entries checksum")) disk.bytes[1024+32] ^= 1;
+        if (expected.equals("GPT backup checksum")) disk.bytes[disk.bytes.length-512+56] ^= 1;
+        if (expected.equals("GPT backup entries")) disk.bytes[disk.bytes.length-33*512+32] ^= 1;
+        if (expected.equals("FAT mirror")) disk.bytes[secondFat+8] ^= 1;
+        if (expected.equals("directory chain")) {
+            Arrays.fill(disk.bytes, firstFat+8, firstFat+12, (byte)0);
+            Arrays.fill(disk.bytes, secondFat+8, secondFat+12, (byte)0);
+        }
+        try {
+            new IsoVerifier().verify(disk, false, null);
+            throw new AssertionError("accepted corrupt " + expected);
+        } catch (IOException e) {
+            if (!e.getMessage().contains(expected)) throw e;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         for (boolean corrupt : new boolean[]{false, true}) {
             run(false, 512, corrupt);
             run(false, 4096, corrupt);
             run(true, 512, corrupt);
         }
-        System.out.println("ISO readback: 6 cases passed");
+        for (String issue : new String[]{"MBR partition", "GPT header checksum",
+                "GPT entries checksum", "GPT backup checksum", "GPT backup entries", "FAT mirror", "directory chain"})
+            damagedMetadata(issue);
+        System.out.println("ISO readback: 13 cases passed");
     }
 }

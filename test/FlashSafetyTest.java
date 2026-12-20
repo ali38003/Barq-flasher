@@ -51,6 +51,23 @@ public final class FlashSafetyTest {
         };
     }
 
+    private static byte[] tar(byte[] payload) {
+        byte[] data = new byte[1536 + (payload.length+511)/512*512];
+        byte[] name = "boot.img".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(name,0,data,0,name.length);
+        byte[] length = String.format(java.util.Locale.ROOT,"%011o",payload.length).getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(length,0,data,124,length.length);
+        Arrays.fill(data,148,156,(byte)32);
+        data[156] = '0';
+        System.arraycopy("ustar".getBytes(StandardCharsets.US_ASCII),0,data,257,5);
+        int sum = 0;
+        for(int i=0;i<512;i++) sum += data[i]&255;
+        System.arraycopy(String.format(java.util.Locale.ROOT,"%06o",sum).getBytes(StandardCharsets.US_ASCII),0,data,148,6);
+        data[154] = 0;
+        System.arraycopy(payload,0,data,512,payload.length);
+        return data;
+    }
+
     private static byte[] gzip(byte[] b) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (GZIPOutputStream zip = new GZIPOutputStream(out)) { zip.write(b); }
@@ -187,6 +204,20 @@ public final class FlashSafetyTest {
         if (!Arrays.equals(zipTarget.bytes, Arrays.copyOf(payload, 2 * CHUNK)))
             throw new AssertionError("ZIP did not extract the largest image");
         System.out.println("PASS ZIP data descriptor and largest image selection");
+        // A framed LZ4 stream of 4096 identical bytes, including back-references.
+        byte[] lz4 = {4, 34, 77, 24, 100, 112, -71, 33, 0, 0, 0, 31, 7, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -17, -64, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0, 0, 0, 9, 96, -77, 7};
+        Drive lzTarget = new Drive(512,4096);
+        FlashEngine.flashRaw(lzTarget,image(lz4),full,null);
+        for (byte v : lzTarget.bytes) if (v != 7) throw new AssertionError("invalid LZ4 decode");
+        System.out.println("PASS framed LZ4");
+        Drive tarTarget = new Drive(512,2*CHUNK);
+        FlashEngine.flashRaw(tarTarget,image(gzip(tar(payload))),full,null);
+        if (!Arrays.equals(tarTarget.bytes,Arrays.copyOf(payload,2*CHUNK)))
+            throw new AssertionError("wrote TAR envelope instead of its image");
+        Drive emptyZip = new Drive(512,CHUNK);
+        reject("empty ZIP",emptyZip,() -> FlashEngine.flashRaw(emptyZip,
+                image(new byte[]{80,75,5,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}),full,null));
+        System.out.println("PASS gzip wrapped TAR image");
         if (failures > 0) throw new AssertionError(failures + " unsafe flash cases");
         System.out.println("PASS valid resume, tail padding and exact-fit gzip");
     }

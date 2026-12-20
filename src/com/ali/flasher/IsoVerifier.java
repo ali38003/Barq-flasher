@@ -64,7 +64,57 @@ final class IsoVerifier {
     private boolean exfat;
     private int bps, spc;
     private long heap, fat, end, cached = -1;
-    private byte[] sector, buffer;
+    private byte[] sector, buffer, mirror;
+
+    // Never bypass a broken partition map by blindly seeking to PART_START.
+    private long partitionEnd(long base) throws IOException {
+        io.read(0, sector, 0, bps);
+        check(number(sector,510,2) == 0xaa55, "MBR signature");
+        int type = sector[450] & 255;
+        if (type != 0xee) {
+            check(type == (exfat ? 7 : 12) && number(sector,454,4) == base, "MBR partition");
+            return base + number(sector,458,4);
+        }
+        check(number(sector,454,4) == 1 && number(sector,458,4) ==
+                Math.min(0xffffffffL, io.totalBlocks()-1), "protective MBR");
+        io.read(1, sector, 0, bps);
+        check("EFI PART".equals(new String(sector,0,8,"US-ASCII"))
+                && number(sector,12,4) == 92 && number(sector,24,8) == 1
+                && number(sector,32,8) == io.totalBlocks()-1
+                && number(sector,72,8) == 2 && number(sector,80,4) == 128
+                && number(sector,84,4) == 128, "GPT header");
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        long expected = number(sector,16,4);
+        java.util.Arrays.fill(sector,16,20,(byte)0);
+        crc.update(sector,0,92);
+        check(crc.getValue() == expected, "GPT header checksum");
+        byte[] entries = new byte[128 * 128];
+        io.read(2, entries, 0, entries.length);
+        crc.reset();
+        crc.update(entries);
+        check(crc.getValue() == number(sector,88,4), "GPT entries checksum");
+        long tail = io.totalBlocks() - 1;
+        long table = tail - entries.length / bps;
+        byte[] backup = new byte[bps];
+        io.read(tail, backup, 0, bps);
+        long backupCrc = number(backup,16,4);
+        java.util.Arrays.fill(backup,16,20,(byte)0);
+        crc.reset();
+        crc.update(backup,0,92);
+        check(crc.getValue() == backupCrc, "GPT backup checksum");
+        byte[] expectedBackup = sector.clone();
+        Fat32.p64(expectedBackup,24,tail);
+        Fat32.p64(expectedBackup,32,1);
+        Fat32.p64(expectedBackup,72,table);
+        check(java.util.Arrays.equals(expectedBackup, backup), "GPT backup header");
+        byte[] mirrorEntries = new byte[entries.length];
+        io.read(table, mirrorEntries, 0, mirrorEntries.length);
+        check(java.util.Arrays.equals(entries, mirrorEntries), "GPT backup entries");
+        long last = number(entries,40,8);
+        check(number(entries,32,8) == base && base >= number(sector,40,8)
+                && last >= base && last <= number(sector,48,8), "GPT partition");
+        return last + 1;
+    }
 
     void verify(BlockIO device, boolean isExfat, Progress callback) throws IOException {
         io = device;
@@ -74,6 +124,7 @@ final class IsoVerifier {
         io.sync();
         long base = Fat32.PART_START;
         sector = new byte[bps];
+        long limit = partitionEnd(base);
         io.read(base, sector, 0, bps);
         String fs = exfat ? "EXFAT" : "FAT32";
         check(fs.equals(new String(sector, exfat ? 3 : 82, 5, "US-ASCII"))
@@ -88,13 +139,14 @@ final class IsoVerifier {
         } else {
             check(number(sector, 11, 2) == bps && sector[16] == 2, fs);
             spc = sector[13] & 255;
+            mirror = new byte[bps];
             fat = base + number(sector, 14, 2);
             heap = fat + 2 * number(sector, 36, 4);
             end = base + number(sector, 32, 4);
             root = number(sector, 44, 4);
         }
         check(spc > 0 && (spc & (spc - 1)) == 0 && spc * bps <= 65536
-                && heap > base && end > heap && end <= io.totalBlocks(), fs + " layout");
+                && heap > base && end > heap && end == limit && end <= io.totalBlocks(), fs + " layout");
         buffer = new byte[spc * bps];
         directories.add(new Directory("", root));
         if (progress != null) progress.onProgress("verify", 0, total);
@@ -118,6 +170,8 @@ final class IsoVerifier {
         check(lba < fat + (heap - fat) / 2, "FAT bounds");
         if (cached != lba) {
             io.read(lba, sector, 0, bps);
+            io.read(lba + (heap - fat) / 2, mirror, 0, bps);
+            check(java.util.Arrays.equals(sector, mirror), "FAT mirror");
             cached = lba;
         }
         long value = number(sector, (int)(cluster * 4 % bps), 4) & 0x0fffffffL;
@@ -159,7 +213,10 @@ final class IsoVerifier {
             readCluster(c, data, d.path);
             for (int p = 0; p < data.length; p += 32) {
                 int first = data[p] & 255, attr = data[p+11] & 255;
-                if (first == 0) return;
+                if (first == 0) {
+                    check(next(c) == -1, d.path + " directory chain");
+                    return;
+                }
                 if (attr == 15) {
                     if ((first & 64) != 0) {
                         check(name.isEmpty(), d.path);

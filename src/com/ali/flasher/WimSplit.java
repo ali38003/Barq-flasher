@@ -43,6 +43,12 @@ final class WimSplit {
     private static long length(ByteBuffer b, int pos) { return b.getLong(pos) & MASK; }
     private static long offset(ByteBuffer b, int pos) { return b.getLong(pos + 8); }
 
+    // All ranges have already been checked against the source length.
+    private static boolean disjoint(long start, long size, ByteBuffer h, int descriptor) {
+        long other = offset(h, descriptor);
+        return start + size <= other || other + length(h, descriptor) <= start;
+    }
+
     static List<Part> split(Iso9660.Source src, Iso9660.Entry e, long limit) throws IOException {
         ByteBuffer h = read(src, e, 0, HEADER);
         require(h.getLong(0) == 0x0000004d4957534dL && h.getInt(8) == HEADER &&
@@ -57,6 +63,7 @@ final class WimSplit {
                 offset(h, 72) <= e.size - xml, "invalid XML range");
         require(offset(h, 48) >= HEADER && limit <= 0xffffffffL, "invalid table range");
         ByteBuffer table = read(src, e, offset(h, 48), (int) bytes);
+        require(disjoint(offset(h, 48), bytes, h, 72), "overlapping XML and lookup table");
         List<Integer> order = new ArrayList<>();
         int images = 0;
         for (int pos = 0; pos < bytes; pos += RECORD) {
@@ -65,6 +72,11 @@ final class WimSplit {
             require((flags & ~6) == 0 && table.getShort(pos + 24) == 1,
                     "solid or nonstandard resource");
             require(start >= HEADER && n > 0 && start <= e.size - n, "invalid resource range");
+            long original = table.getLong(pos + 16);
+            require(original > 0 && ((flags & 4) != 0 || original == n),
+                    "invalid uncompressed resource length");
+            require(disjoint(start, n, h, 48) && disjoint(start, n, h, 72),
+                    "resource overlaps XML or lookup table");
             if ((flags & 2) != 0) images++;
             order.add(pos);
         }

@@ -194,7 +194,7 @@ set -e
 mkdir -p build/tests
 cp="libs/commons-compress.jar:libs/xz.jar"
 javac --release 8 -encoding UTF-8 -cp "$cp" -d build/tests $(grep -L '^import android\.' src/com/ali/flasher/*.java) test/*.java
-for t in test.FlashSafetyTest test.SwmPreflightTest test.MultiSizeTest com.ali.flasher.IsoVerifierTest com.ali.flasher.IsoRoundTripTest com.ali.flasher.WimSplitTest
+for t in test.PartitionTest test.FlashSafetyTest test.SwmPreflightTest test.MultiSizeTest com.ali.flasher.IsoVerifierTest com.ali.flasher.IsoRoundTripTest com.ali.flasher.WimSplitTest
 do
   java -cp "build/tests:$cp" "$t"
 done

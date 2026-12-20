@@ -14,12 +14,14 @@ public class MultiSizeTest {
     // Keep only the first 8 MiB of the fake disk. No external boot assets required.
     static class Disk implements BlockIO {
         final byte[] bytes = new byte[8 * MB];
+        final byte[] lastSector = new byte[512];
         int writes;
         boolean large;
         public int blockSize() { return 512; }
         public long totalBlocks() { return (large ? 546 : 8) * 2048L; }
         public void write(long lba, byte[] b, int off, int len) {
             writes++;
+            if (lba == totalBlocks() - 1) System.arraycopy(b, off, lastSector, 0, 512);
             if (lba * 512 < bytes.length) System.arraycopy(b, off, bytes, (int) lba * 512, len);
         }
         public void read(long lba, byte[] b, int off, int len) {
@@ -89,6 +91,16 @@ public class MultiSizeTest {
         MultiEngine.flashMulti(d, Collections.singletonList(compressed), assets, options, null);
         if (!Arrays.equals(payload, ExFatEditor.open(d, 2048).readSmall("", "linux.iso")))
             throw new AssertionError("truncated compressed image in new layout");
+        byte[] config = ("{\"theme\":{\"file\":\"/custom/theme.txt\"},\"persistence\":["
+                + "{\"image\":\"/LINUX.ISO\",\"backend\":\"/persistence/linux.dat\"}]}")
+                .getBytes("UTF-8");
+        ExFatEditor preconfigured = ExFatEditor.open(d, 2048);
+        preconfigured.ensureDir("ventoy");
+        preconfigured.addBytes("ventoy", "ventoy.json", config);
+        preconfigured.commit();
+        compressed.persistenceBytes = 32L * MB;
+        reject(d, () -> VentoyAdd.addSystems(d, Collections.singletonList(compressed), null));
+        compressed.persistenceBytes = 0;
 
         Disk add = new Disk();
         long sectors = add.totalBlocks() - 2048;
@@ -99,15 +111,27 @@ public class MultiSizeTest {
         add.bytes[511] = (byte) 0xaa;
         ExFatWriter writer = new ExFatWriter(add, 2048, sectors, "Ventoy");
         writer.addBytes("", "LINUX.ISO", new byte[] {1, 2, 3});
+        writer.ensureDir("ventoy");
+        writer.addBytes("ventoy", "ventoy.json", config);
         writer.finish();
         if (!VentoyAdd.probe(add).isVentoy) throw new AssertionError("fixture");
+        reject(add, () -> VentoyAdd.deleteSystem(add, "LINUX.ISO", null));
         MultiEngine.Item large = item(new byte[8 * MB], "large.img.gz");
         reject(add, () -> VentoyAdd.addSystems(add, Arrays.asList(compressed, large), null));
         VentoyAdd.addSystems(add, Collections.singletonList(compressed), null);
         ExFatEditor ed = ExFatEditor.open(add, 2048);
+        if (!Arrays.equals(config, ed.readSmall("ventoy", "ventoy.json")))
+            throw new AssertionError("ordinary addition rewrote unrelated Ventoy settings");
         if (!Arrays.equals(new byte[] {1, 2, 3}, ed.readSmall("", "LINUX.ISO"))
                 || !Arrays.equals(payload, ed.readSmall("", "linux-2.iso")))
             throw new AssertionError("renaming or decoded length failed when adding to exFAT");
-        System.out.println("PASS multi-boot and in-place add: decoded capacity, cancellation, contents, names");
+        options.scheme = "GPT";
+        assets.ventoyDiskImgXz = new ByteArrayInputStream(xz.toByteArray());
+        MultiEngine.flashMulti(d, Collections.singletonList(compressed), assets, options, null);
+        byte[] guid = Arrays.copyOfRange(d.bytes, 512 + 56, 512 + 72);
+        if (Arrays.equals(guid, new byte[16]) ||
+                !Arrays.equals(guid, Arrays.copyOfRange(d.lastSector, 56, 72)))
+            throw new AssertionError("inconsistent GPT disk GUIDs");
+        System.out.println("PASS multi-boot and in-place add: decoded capacity, cancellation, contents, names, settings and GPT GUID");
     }
 }

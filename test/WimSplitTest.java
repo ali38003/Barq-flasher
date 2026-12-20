@@ -77,7 +77,24 @@ public final class WimSplitTest {
             WimSplit.prepare(large,Collections.singletonList(large.entry()));
             throw new AssertionError("solid archive accepted");
         } catch (IOException expected) { check(expected.getMessage().contains("solid")); }
-        System.out.println("PASS split WIM headers, resources, 6 GiB plan, solid rejection");
+        Image malformed = new Image(110);
+        malformed.b.putLong(258 + 16, 111);
+        reject(malformed, "uncompressed resource length");
+        malformed = new Image(110);
+        malformed.b.putLong(258 + 8, 357);
+        reject(malformed, "resource overlaps");
+        malformed = new Image(110);
+        malformed.b.putLong(72 + 8, 357);
+        reject(malformed, "overlapping XML");
+        System.out.println("PASS split WIM headers, resources, 6 GiB plan, solid and malformed rejection");
+    }
+    private static void reject(Image image, String reason) throws IOException {
+        try {
+            WimSplit.split(image, image.entry(), 450);
+            throw new AssertionError("expected rejection: " + reason);
+        } catch (IOException expected) {
+            check(expected.getMessage().contains(reason));
+        }
     }
     static byte[] materialize(Image image) throws IOException {
         byte[] bytes = new byte[(int)image.size()];

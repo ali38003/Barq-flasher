@@ -365,18 +365,19 @@ public class MultiEngine {
         mbr[510] = 0x55; mbr[511] = (byte) 0xAA;
         io.write(0, mbr, 0, 512);
 
-        byte[] header = gptHeader(1, total - 1, 2, total, entrySectors, entriesCrc);
+        byte[] diskGuid = Fat32.guid(java.util.UUID.randomUUID().toString());
+        byte[] header = gptHeader(1, total - 1, 2, total, entrySectors, entriesCrc, diskGuid);
         io.write(1, header, 0, 512);
         io.write(2, entries, 0, entries.length);
         long backupEntriesLba = total - 1 - entrySectors;
         byte[] backup = gptHeader(total - 1, 1, backupEntriesLba, total,
-                entrySectors, entriesCrc);
+                entrySectors, entriesCrc, diskGuid);
         io.write(backupEntriesLba, entries, 0, entries.length);
         io.write(total - 1, backup, 0, 512);
     }
 
     private static byte[] gptHeader(long myLba, long altLba, long entriesLba,
-                                    long total, int entrySectors, long entriesCrc) {
+                                    long total, int entrySectors, long entriesCrc, byte[] diskGuid) {
         byte[] h = new byte[512];
         Fat32.pStr(h, 0, "EFI PART", 8);
         Fat32.p32(h, 8, 0x00010000);
@@ -385,7 +386,7 @@ public class MultiEngine {
         Fat32.p64(h, 32, altLba);
         Fat32.p64(h, 40, 2 + entrySectors);
         Fat32.p64(h, 48, total - 2 - entrySectors);
-        System.arraycopy(Fat32.guid(java.util.UUID.randomUUID().toString()), 0, h, 56, 16);
+        System.arraycopy(diskGuid, 0, h, 56, diskGuid.length);
         Fat32.p64(h, 72, entriesLba);
         Fat32.p32(h, 80, 128);
         Fat32.p32(h, 84, 128);
