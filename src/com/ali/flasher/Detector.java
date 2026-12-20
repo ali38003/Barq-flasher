@@ -108,6 +108,8 @@ public class Detector {
         boolean linuxHint = isLinuxName(lower);
         try {
             List<Iso9660.Entry> entries = Iso9660.list(src);
+            BootReport report = BootReport.scan(src,entries);
+            String media = Udf.present(src) ? "UDF" : "ISO9660";
             boolean hasBootmgr = false, hasSetup = false, hasSources = false;
             boolean hasLinuxDirs = false, hasEfi = false;
             long maxFile = 0;
@@ -155,6 +157,8 @@ public class Detector {
                     r.noteAr = "وضع ويندوز: تُهيأ الفلاشة FAT32 وتُنسخ ملفات التثبيت لتقلع UEFI. الكتابة المباشرة Raw لا تُقلع ويندوز.";
                     r.noteEn = "Windows mode: the drive is formatted FAT32 and setup files are copied for UEFI boot. Raw write does not boot Windows.";
                 }
+                r.noteAr = media + " • " + report.text(true) + "\n" + r.noteAr;
+                r.noteEn = media + " • " + report.text(false) + "\n" + r.noteEn;
                 return;
             }
             r.kind = linuxHint || hasLinuxDirs ? "linux-iso" : "iso";
@@ -170,16 +174,20 @@ public class Detector {
                 r.noteEn = "Raw write: the image is copied as-is and boots like a disc.";
             }
             applyProfile(r, lower);
+            r.noteAr = media + " • " + report.text(true) + "\n" + r.noteAr;
+            r.noteEn = media + " • " + report.text(false) + "\n" + r.noteEn;
         } catch (IOException e) {
             r.kind = "iso";
             r.osLabelAr = "صورة ISO";
             r.osLabelEn = "ISO image";
             r.mode = windows ? MODE_WINDOWS : MODE_RAW;
+            r.noteAr = "تعذرت قراءة شجرة الملفات وفحص EFI. " + e.getMessage();
+            r.noteEn = "Unable to read image directories or inspect EFI. " + e.getMessage();
         }
     }
 
     private static void classifyByNameAndMagic(Result r, String lower, byte[] head, boolean inner) {
-        boolean gpt = head != null && head.length > 512
+        boolean gpt = head != null && head.length >= 515
                 && head[512] == 'E' && head[513] == 'F' && head[514] == 'I';
         boolean mbr = head != null && head.length > 511
                 && (head[510] & 0xFF) == 0x55 && (head[511] & 0xFF) == 0xAA;

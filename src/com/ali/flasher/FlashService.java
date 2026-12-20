@@ -183,6 +183,11 @@ public class FlashService extends Service {
                 }
                 @Override public boolean isCancelled() { return cancelFlag; }
             };
+            job.options.assets = new NtfsVolume.Assets() {
+                public InputStream open(String path) throws java.io.IOException {
+                    return getAssets().open(path);
+                }
+            };
             if (job.checkBadBlocks) checkBadBlocks(io, prog);
             if (job.formatOnly) {
                 FlashEngine.format(io, job.options, prog);
@@ -482,7 +487,37 @@ public class FlashService extends Service {
         }
     }
 
-    public static void start(Context ctx, Job job) {
+    public static void start(final Context ctx, final Job job) {
+        boolean windows = job.multiItems == null && job.uri != null &&
+                Detector.MODE_WINDOWS.equals(job.options.mode) && job.options.persistenceBytes == 0;
+        if ((windows || job.formatOnly) && ctx instanceof android.app.Activity) {
+            final android.app.Activity a = (android.app.Activity) ctx;
+            a.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            new android.app.AlertDialog.Builder(a)
+                .setTitle(S.t("اختر نظام الملفات", "Choose file system"))
+                .setMessage(job.formatOnly ?
+                        S.t("تهيئة NTFS تنشئ قسم بيانات باسم BARQ. سيُمسح محتوى الفلاشة.",
+                            "NTFS creates a BARQ data volume. The drive will be erased.") :
+                        S.t("خيار NTFS ينشئ قسم FAT32 لإقلاع UEFI وقسم NTFS لملف install.wim أو install.esd. يتطلب قطاع 512 بايت. ستُمسح الفلاشة.",
+                            "NTFS creates a FAT32 UEFI boot partition and an NTFS partition for install.wim or install.esd. Requires 512-byte sectors. The drive will be erased."))
+                .setPositiveButton(job.options.fs,new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d,int which) { launch(ctx,job); }
+                })
+                .setNeutralButton(job.formatOnly ? "NTFS" : "FAT32 + NTFS",
+                        new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d,int which) {
+                        job.options.fs="NTFS";
+                        launch(ctx,job);
+                    }
+                })
+                .setNegativeButton(S.cancel(),null).show();
+            return;
+        }
+        launch(ctx,job);
+    }
+
+    private static void launch(Context ctx, Job job) {
+        if (state.running || pendingJob != null) return;
         pendingJob = job;
         Intent i = new Intent(ctx, FlashService.class);
         ctx.startForegroundService(i);

@@ -24,6 +24,7 @@ public class FlashEngine {
          *  the image (hashing as we go) and continue from that offset. */
         public long resumeFromBytes = 0;
         String resumeDigest;
+        NtfsVolume.Assets assets;
     }
 
     public static String sha256OfImage(Iso9660.Source src, Progress prog) throws Exception {
@@ -188,12 +189,15 @@ public class FlashEngine {
                     "ISO/Windows mode needs a plain uncompressed ISO to copy its files; compressed images work in DD mode."));
         List<Iso9660.Entry> entries = Iso9660.list(src);
         SwmPreflight.validate(src, entries);
+        BootReport report = BootReport.scan(src, entries);
+        if (report.failed != 0) throw new IOException(report.text(S.ar));
         long capacity = checkedCapacity(io);
         checkCancelled(prog);
         long total = 0;
         boolean hasEfiBoot = false;
         boolean exfat = "exFAT".equalsIgnoreCase(opt.fs);
-        if (!exfat) entries = WimSplit.prepare(src, entries);
+        boolean ntfs = "NTFS".equalsIgnoreCase(opt.fs);
+        if (!ntfs && !exfat) entries = WimSplit.prepare(src, entries);
         if (io.blockSize() != 512 && (exfat || opt.persistenceBytes > 0))
             throw new IOException("exFAT ISO and persistence need 512-byte sectors");
         if (opt.persistenceBytes < 0 || opt.persistenceBytes > capacity ||
@@ -204,7 +208,7 @@ public class FlashEngine {
                 throw new IOException("duplicate ISO path: " + e.path);
             if (!e.dir) {
                 if (e.size > capacity - total) throw new IOException("drive too small for ISO");
-                if (!exfat && e.size > 0xFFFFFFFFL)
+                if (!exfat && !ntfs && e.size > 0xFFFFFFFFL)
                     throw new IOException(e.path + " (" + e.size + " bytes) " + S.t(
                             "يتجاوز حد FAT32. استخدم أجزاء SWM جاهزة لملف install.wim.",
                             "exceeds FAT32 limit. For install.wim use pre-split SWM files."));
@@ -215,6 +219,11 @@ public class FlashEngine {
         }
         if (Detector.MODE_WINDOWS.equals(opt.mode) && !hasEfiBoot)
             throw new IOException(S.t("صورة ويندوز تفتقد ملف إقلاع UEFI", "Windows image lacks a UEFI loader"));
+        if (ntfs) {
+            if (!hasEfiBoot) throw new IOException("Windows UEFI bootloader required");
+            NtfsSetup.install(io, new LayoutProbe(io), src, entries, opt, prog);
+            return;
+        }
         if (total == 0) throw new IOException("ISO has no usable files");
         if (total > capacity - opt.persistenceBytes - 64L * 1024 * 1024)
             throw new IOException("drive too small for ISO files + persistence");
@@ -422,6 +431,10 @@ public class FlashEngine {
         if (io.totalBlocks() < Fat32.PART_START + 65536 + 34)
             throw new IOException("drive too small");
         checkCancelled(prog);
+        if ("NTFS".equalsIgnoreCase(opt.fs)) {
+            NtfsSetup.format(io, opt, prog);
+            return;
+        }
         if (!opt.quickFormat) zeroWholeDrive(io, prog);
         if ("exFAT".equalsIgnoreCase(opt.fs)) {
             ExFat.format(io, opt.gpt, opt.label, opt.clusterKb, prog);

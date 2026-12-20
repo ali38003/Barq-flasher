@@ -6,7 +6,7 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Minimal ISO9660 + Joliet reader (enough to extract Windows/Linux installer ISOs). */
+/** ISO9660, Joliet and optical UDF reader. */
 public class Iso9660 {
     public interface Source {
         InputStream open() throws IOException;
@@ -19,7 +19,8 @@ public class Iso9660 {
         public long size;
         public long extent; // 2048-byte sector
         public boolean dir;
-        private List<long[]> parts;
+        List<long[]> parts;
+        int embeddedOffset;
     }
 
     private static final int SECTOR = 2048;
@@ -28,14 +29,15 @@ public class Iso9660 {
         try {
             byte[] sec = readAt(src, 16L * SECTOR, SECTOR);
             return sec != null && sec.length >= 6 && sec[1] == 'C' && sec[2] == 'D' && sec[3] == '0'
-                    && sec[4] == '0' && sec[5] == '1';
+                    && sec[4] == '0' && sec[5] == '1' || Udf.present(src);
         } catch (IOException e) {
             return false;
         }
     }
 
-    /** List all entries recursively. Prefers Joliet names when present. */
+    /** UDF takes priority: a bridge may expose only a README via ISO9660. */
     public static List<Entry> list(Source src) throws IOException {
+        if (Udf.present(src)) return Udf.list(src);
         byte[] rootRecord = null;
         boolean joliet = false;
         for (int s = 16; s < 32; s++) {
@@ -143,7 +145,7 @@ public class Iso9660 {
 
     static InputStream openAt(final Source src, Entry e, long offset) throws IOException {
         if (offset < 0 || offset > e.size) throw new IOException("invalid ISO offset");
-        if (e.parts == null) return openPart(src, e.extent * SECTOR + offset, e.size - offset);
+        if (e.parts == null) return openPart(src, e.extent * SECTOR + e.embeddedOffset + offset, e.size - offset);
         final long start = offset;
         return new InputStream() {
             long skip = start;
@@ -219,10 +221,11 @@ public class Iso9660 {
 
     static void skipFully(InputStream in, long n) throws IOException {
         long left = n;
-        byte[] tmp = new byte[65536];
+        byte[] tmp = null;
         while (left > 0) {
             long s = in.skip(left);
             if (s <= 0) {
+                if (tmp == null) tmp = new byte[65536];
                 int r = in.read(tmp, 0, (int) Math.min(tmp.length, left));
                 if (r < 0) throw new IOException("unexpected EOF while seeking");
                 s = r;

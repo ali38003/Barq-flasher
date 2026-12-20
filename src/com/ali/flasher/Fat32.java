@@ -157,6 +157,11 @@ public class Fat32 {
     public static long[] writeTwoPartitionTable(BlockIO io, boolean gpt,
             int mbrType1, String name1, String name2, long p2Sectors)
             throws IOException {
+        return writeTwoPartitionTable(io, gpt, mbrType1, name1, name2, p2Sectors, false);
+    }
+
+    static long[] writeTwoPartitionTable(BlockIO io, boolean gpt, int mbrType1,
+            String name1, String name2, long p2Sectors, boolean ntfs) throws IOException {
         int bps = io.blockSize();
         long total = io.totalBlocks();
         long p1Start = PART_START;
@@ -178,7 +183,7 @@ public class Fat32 {
             p32(mbr, e + 12, Math.min(p1Sectors, 0xFFFFFFFFL));
             e = 462;
             mbr[e + 1] = 0x00; mbr[e + 2] = 0x02; mbr[e + 3] = 0x00;
-            mbr[e + 4] = (byte) 0x83; // Linux
+            mbr[e + 4] = (byte) (ntfs ? 7 : 0x83);
             mbr[e + 5] = (byte) 0xFE; mbr[e + 6] = (byte) 0xFF; mbr[e + 7] = (byte) 0xFF;
             p32(mbr, e + 8, p2Start);
             p32(mbr, e + 12, Math.min(p2Sectors, 0xFFFFFFFFL));
@@ -208,8 +213,8 @@ public class Fat32 {
             String n1 = name1 == null ? "ALI" : name1;
             for (int i = 0; i < Math.min(n1.length(), 36); i++)
                 p16(entries, 56 + i * 2, n1.charAt(i));
-            // p2 Linux filesystem
-            System.arraycopy(guid("0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
+            // p2 NTFS data or Linux persistence
+            System.arraycopy(guid(ntfs ? "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" : "0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
                     0, entries, 128, 16);
             System.arraycopy(guid(UUID.randomUUID().toString()), 0, entries, 144, 16);
             p64(entries, 160, p2Start);

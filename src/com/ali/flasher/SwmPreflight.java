@@ -25,11 +25,12 @@ public final class SwmPreflight {
                     || name.indexOf('/', 8) >= 0) continue;
             // WIM header: signature, header length, GUID and two 16-bit part counters.
             if (e.dir || e.size < 208 || e.extent < 0 || e.extent > Long.MAX_VALUE / 2048
-                    || (size > 0 && e.extent * 2048 > size - e.size))
+                    || (size > 0 && e.parts == null && e.extent * 2048 + e.embeddedOffset > size - e.size))
                 throw new IOException("Invalid or truncated SWM extent: " + e.path);
-            byte[] raw = Iso9660.readAt(src, e.extent * 2048, 44);
-            if (raw == null || raw.length != 44)
-                throw new IOException("Truncated SWM header: " + e.path);
+            byte[] raw = new byte[44];
+            try (java.io.DataInputStream input = new java.io.DataInputStream(Iso9660.openEntry(src,e))) {
+                input.readFully(raw);
+            }
             ByteBuffer h = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
             if (h.getLong(0) != 0x0000004d4957534dL || h.getInt(8) < 208 || h.getInt(8) > e.size)
                 throw new IOException("Invalid MSWIM header: " + e.path);
