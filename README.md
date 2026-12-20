@@ -1,8 +1,8 @@
-# ⚡ Barq Flasher — مفلّش برق
+# ⚡ BARQ - Flasher & info
 
 **English** · [العربية](#العربية)
 
-Barq Flasher is an Arabic-first Android app (with one-tap English) that writes
+BARQ - Flasher & info is an Arabic-first Android app (with one-tap English) that writes
 bootable operating-system images to a USB flash drive directly from your phone —
 **no root and no computer required**. It talks to the drive through the Android
 USB Host API and a from-spec SCSI Mass Storage (BOT) implementation.
@@ -104,7 +104,7 @@ Compress (Apache-2.0). Everything runs on-device; no servers, no tracking.
 
 <a id="العربية"></a>
 
-# ⚡ مفلّش برق — Barq Flasher
+# ⚡ BARQ - Flasher & info
 
 تطبيق أندرويد عربي أولًا (مع إنجليزي بزر واحد) يفلش أنظمة التشغيل على
 فلاشة USB من الجوال مباشرة، **بدون روت وبدون كمبيوتر**. يتواصل مع

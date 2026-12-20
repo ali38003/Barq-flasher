@@ -8,7 +8,7 @@ public class S {
         return ar ? arabic : english;
     }
 
-    public static String appName() { return t("مفلّش علي", "Ali Flasher"); }
+    public static String appName() { return "BARQ - Flasher & info"; }
     public static String tagline() {
         return t("فلّش أي نظام من جوالك، بدون روت", "Flash any OS from your phone, no root");
     }
