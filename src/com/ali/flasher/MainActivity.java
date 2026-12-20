@@ -176,6 +176,16 @@ public class MainActivity extends Activity {
      *  permission only now (when it is actually needed), with a short why.
      *  Flashing proceeds either way; without it the progress notification
      *  simply stays hidden. */
+    private boolean bindConfirmedDrive(FlashService.Job job, UsbDevice selected, long capacity) {
+        if (selected == null || drive == null || selected.getDeviceId() != drive.getDeviceId()) {
+            Toast.makeText(this, S.noDrive(), Toast.LENGTH_LONG).show();
+            return false;
+        }
+        job.device = selected;
+        job.expectedCapacity = capacity;
+        return true;
+    }
+
     private void startFlashService(FlashService.Job job) {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -1548,6 +1558,8 @@ public class MainActivity extends Activity {
     }
 
     private void confirmFlash() {
+        final UsbDevice confirmedDrive = drive;
+        final long confirmedCapacity = driveCapacity;
         if (FlashService.state.running) return;
         if (fileUri == null || drive == null) {
             Toast.makeText(this, S.needFileDrive(), Toast.LENGTH_LONG).show();
@@ -1649,7 +1661,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton(S.confirmYes(), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         FlashService.Job job = new FlashService.Job();
-                        job.device = drive;
+                        if (!bindConfirmedDrive(job, confirmedDrive, confirmedCapacity)) return;
                         job.uri = fileUri;
                         job.fileName = fileName;
                         job.fileSize = fileSize;
@@ -1691,6 +1703,8 @@ public class MainActivity extends Activity {
     }
 
     private void confirmResume() {
+        final UsbDevice confirmedDrive = drive;
+        final long confirmedCapacity = driveCapacity;
         if (FlashService.state.running) return;
         final FlashService.Job job = FlashService.lastJob;
         if (job == null || job.uri == null) return;
@@ -1710,7 +1724,7 @@ public class MainActivity extends Activity {
                 .setMessage(msg)
                 .setPositiveButton(S.resumeBtn(), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        job.device = drive;
+                        if (!bindConfirmedDrive(job, confirmedDrive, confirmedCapacity)) return;
                         job.resumeBytes = FlashService.state.resumeBytes;
                         job.hashFirst = false;
                         job.formatOnly = false;
@@ -1722,6 +1736,8 @@ public class MainActivity extends Activity {
     }
 
     private void confirmRestore() {
+        final UsbDevice confirmedDrive = drive;
+        final long confirmedCapacity = driveCapacity;
         if (FlashService.state.running) return;
         if (drive == null) {
             Toast.makeText(this, S.noDrive(), Toast.LENGTH_LONG).show();
@@ -1746,7 +1762,7 @@ public class MainActivity extends Activity {
                                         new DialogInterface.OnClickListener() {
                                             @Override public void onClick(DialogInterface dd, int w) {
                                                 FlashService.Job job = new FlashService.Job();
-                                                job.device = drive;
+                                                if (!bindConfirmedDrive(job, confirmedDrive, confirmedCapacity)) return;
                                                 job.formatOnly = true;
                                                 job.options.fs = which == 0 ? "FAT32" : "exFAT";
                                                 FlashEngine.Options eff = effectiveOptions();
@@ -2236,6 +2252,8 @@ public class MainActivity extends Activity {
     private void confirmMulti() { confirmMulti(false); }
     private void confirmMultiAdd() { confirmMulti(true); }
     private void confirmMulti(final boolean addNoErase) {
+        final UsbDevice confirmedDrive = drive;
+        final long confirmedCapacity = driveCapacity;
         if (FlashService.state.running) return;
         if (multiItems.isEmpty() || drive == null) {
             Toast.makeText(this, S.needFileDrive(), Toast.LENGTH_LONG).show();
@@ -2339,7 +2357,7 @@ public class MainActivity extends Activity {
                         new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         FlashService.Job job = new FlashService.Job();
-                        job.device = drive;
+                        if (!bindConfirmedDrive(job, confirmedDrive, confirmedCapacity)) return;
                         job.checkBadBlocks = badBlocksBox != null
                                 && badBlocksBox.isChecked();
                         job.addToExisting = addNoErase;
@@ -2486,6 +2504,8 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDeleteExisting(final String name) {
+        final UsbDevice confirmedDrive = drive;
+        final long confirmedCapacity = driveCapacity;
         if (FlashService.state.running || drive == null) return;
         new AlertDialog.Builder(this)
                 .setTitle(S.deleteExistingTitle())
@@ -2495,7 +2515,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton(S.deleteYes(), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         FlashService.Job job = new FlashService.Job();
-                        job.device = drive;
+                        if (!bindConfirmedDrive(job, confirmedDrive, confirmedCapacity)) return;
                         job.deleteExistingImage = name;
                         startFlashService(job);
                     }

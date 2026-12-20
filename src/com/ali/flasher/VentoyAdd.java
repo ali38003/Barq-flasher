@@ -1,6 +1,7 @@
 package com.ali.flasher;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -243,35 +244,27 @@ public class VentoyAdd {
         ExFatEditor ed = ExFatEditor.open(io, ex.partitionStart);
 
         long[] overall = new long[1];
-        long overallTotal = 0;
-        List<String> names = new ArrayList<String>(ex.images);
-        List<String> outNames = new ArrayList<String>();
-        for (MultiEngine.Item it : items) {
-            overallTotal += Math.max(0, it.fileSize) + it.persistenceBytes;
-            String n = MultiEngine.uniqueName(MultiEngine.sanitize(it.fileName), names);
-            names.add(n);
-            outNames.add(n);
-        }
-        if (overallTotal > ed.freeBytes()) throw new IOException(S.t(
-                "المساحة الحرة على الفلاشة لا تكفي للإضافة",
-                "Not enough free space on the drive for this addition"));
+        byte[] boot = new byte[512];
+        io.read(ex.partitionStart, boot, 0, boot.length);
+        int shift = boot[109] & 0xff;
+        if (shift > 16) throw new IOException("invalid exFAT cluster size");
+        List<String> existing = new ArrayList<String>();
+        for (ExFatEditor.Entry entry : ed.list("")) existing.add(entry.name);
+        MultiEngine.Plan plan = MultiEngine.plan(items, existing, ed.freeBytes(),
+                512L << shift, false, prog);
+        long overallTotal = plan.total;
 
         // Existing persistence registrations, preserved as-is.
         List<String[]> registrations = parseRegistrations(ex.ventoyJson);
 
         for (int i = 0; i < items.size(); i++) {
             MultiEngine.Item it = items.get(i);
-            String name = outNames.get(i);
-            Streams.Opened opened = Streams.openImage(it.src);
-            String outName = name;
-            if (opened.compression != null)
-                outName = MultiEngine.stripCompressionExt(name);
-            long size = opened.innerSize > 0 ? opened.innerSize : it.fileSize;
-            if (size <= 0) { opened.in.close(); throw new IOException("unknown size: " + name); }
-            try {
-                ed.addFile("", outName, size, opened.in, prog, overall, overallTotal);
-            } finally {
-                opened.in.close();
+            String outName = plan.names.get(i);
+            MultiEngine.checkCancelled(prog);
+            try (InputStream in = Streams.openImage(it.src).in) {
+                MultiEngine.checkCancelled(prog);
+                ed.addFile("", outName, plan.sizes.get(i), in, prog, overall, overallTotal);
+                if (in.read() != -1) throw new IOException("image grew during copy: " + outName);
             }
             if (it.persistenceBytes > 0) {
                 ed.ensureDir("persistence");

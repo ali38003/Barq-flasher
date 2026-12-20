@@ -61,22 +61,36 @@ public class Streams {
         else if (comp.equals("zip")) {
             // Two passes: first find largest entry, then reopen and seek to it.
             raw.close();
-            String best = null; long bestSize = -1;
-            ZipInputStream z = new ZipInputStream(new BufferedInputStream(src.open()));
-            ZipEntry e;
-            while ((e = z.getNextEntry()) != null) {
-                if (!e.isDirectory() && e.getSize() > bestSize) {
-                    bestSize = e.getSize(); best = e.getName();
+            String best = null;
+            long bestSize = -1;
+            int index = 0, chosen = -1;
+            try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(src.open()))) {
+                ZipEntry e;
+                while ((e = z.getNextEntry()) != null) {
+                    // Streaming ZIPs store the size and CRC after the data.
+                    z.closeEntry();
+                    if (!e.isDirectory() && e.getSize() > bestSize) {
+                        bestSize = e.getSize();
+                        best = e.getName();
+                        chosen = index;
+                    }
+                    index++;
                 }
             }
-            z.close();
-            if (best == null) throw new IOException("empty zip");
+            if (chosen < 0) throw new IOException("empty zip");
             ZipInputStream z2 = new ZipInputStream(new BufferedInputStream(src.open(), 256 * 1024));
-            while ((e = z2.getNextEntry()) != null) {
-                if (e.getName().equals(best)) break;
+            try {
+                for (int i = 0; i <= chosen; i++) {
+                    ZipEntry e = z2.getNextEntry();
+                    if (e == null || (i == chosen && !best.equals(e.getName())))
+                        throw new IOException("zip changed");
+                }
+                o.in = z2; o.innerSize = bestSize; o.innerName = best;
+                return o;
+            } catch (IOException error) {
+                z2.close();
+                throw error;
             }
-            o.in = z2; o.innerSize = bestSize; o.innerName = best;
-            return o;
         } else if (comp.equals("tar")) {
             raw.close();
             String best = null; long bestSize = -1;

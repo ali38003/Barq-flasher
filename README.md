@@ -78,8 +78,7 @@ never commit it). The APK is written to `out/barq-flasher.apk`.
 ## Honest limitations
 
 - Windows boots **UEFI only** here; legacy BIOS Windows boot is not guaranteed.
-  If the ISO contains a file over 4 GB (`install.wim`), FAT32 cannot hold it —
-  use an image with `install.esd`, or exFAT mode where supported.
+  Standard non-solid MSWIM 1.13 sources/install.wim files over the FAT32 limit are split into SWM parts. Solid archives, oversized individual resources, unsupported layouts and UDF-only media need a compatible source.
 - Persistence is practically assured only for the **Ubuntu family**
   (`casper-rw`) and **Debian/Kodachi family** (`persistence.conf`).
 - **Encrypted persistence does not boot directly** — decrypt it in the app
@@ -170,8 +169,7 @@ export ANDROID_SDK=/path/to/android-sdk
 
 ## حدود صريحة
 
-- ويندوز يقلع **UEFI فقط** هنا، وملف أكبر من 4GB (`install.wim`) لا يقبله
-  FAT32 — استخدم صورة فيها `install.esd`.
+- ويندوز يتطلب UEFI. يقسم برق ملف install.wim الكبير تلقائيًا عند النسخ إلى FAT32 للصور القياسية غير الصلبة MSWIM 1.13. صور UDF وحدها غير مدعومة.
 - الحفظ مضمون عمليًا لعائلتي **Ubuntu** و**Debian/Kodachi** فقط.
 - **الحفظ المشفر لا يقلع مباشرة** — فك تشفيره من التطبيق أول، ونسيان
   الرقم يعني فقدان البيانات.
@@ -184,3 +182,20 @@ export ANDROID_SDK=/path/to/android-sdk
 وضع متعدد الإقلاع يضمّن ملفات إقلاع **Ventoy 1.1.19** بدون تعديل، وهو
 برنامج حر بترخيص **GNU GPL v3.0** (المصدر: https://github.com/ventoy/Ventoy).
 انظر `assets/ventoy/NOTICE.txt`. كل شيء على الجهاز، لا خوادم ولا تتبع.
+
+## Flash integrity and tests
+
+Single-image RAW reads and hashes the decoded source before writing. Resume checks the device identifier, source digest and written prefix. Drives without serial numbers may require restarting after reconnect. Old checkpoints without this information are discarded. ISO extraction repeats the allocation and file reads on a discard-only device before writing. These checks add a read pass. With verification enabled the ISO path reads the actual files back and checks sizes and SHA-256, including generated SWM parts and patched configurations. Verification does not establish firmware bootability.
+
+With the two jars described above under libs/ and a JDK 17 shell, run the following commands from the repository root. All tests below operate on simulated media.
+
+~~~bash
+set -e
+mkdir -p build/tests
+cp="libs/commons-compress.jar:libs/xz.jar"
+javac --release 8 -encoding UTF-8 -cp "$cp" -d build/tests $(grep -L '^import android\.' src/com/ali/flasher/*.java) test/*.java
+for t in test.FlashSafetyTest test.SwmPreflightTest test.MultiSizeTest com.ali.flasher.IsoVerifierTest com.ali.flasher.IsoRoundTripTest com.ali.flasher.WimSplitTest
+do
+  java -cp "build/tests:$cp" "$t"
+done
+~~~

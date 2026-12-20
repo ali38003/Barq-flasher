@@ -68,7 +68,7 @@ public class Detector {
             // DMG trailer check (koly block at end)
             if (lower.endsWith(".dmg") && src.size() > 512) {
                 byte[] tail = Iso9660.readAt(src, src.size() - 512, 512);
-                if (tail != null && tail[0] == 'k' && tail[1] == 'o' && tail[2] == 'l' && tail[3] == 'y') {
+                if (tail != null && tail.length == 512 && tail[0] == 'k' && tail[1] == 'o' && tail[2] == 'l' && tail[3] == 'y') {
                     r.kind = "dmg";
                     r.osLabelAr = "صورة ماك DMG";
                     r.osLabelEn = "macOS DMG image";
@@ -95,6 +95,13 @@ public class Detector {
         }
     }
 
+    static boolean isEfiLoader(String path) {
+        String p = path.toLowerCase(java.util.Locale.ROOT);
+        return p.equals("efi/boot/bootx64.efi") || p.equals("efi/boot/bootaa64.efi")
+                || p.equals("efi/boot/bootia32.efi") || p.equals("efi/boot/bootarm.efi")
+                || p.equals("efi/boot/bootriscv64.efi");
+    }
+
     private static void classifyIso(Result r, Iso9660.Source src, String lower) {
         boolean windows = lower.contains("windows") || lower.contains("win11")
                 || lower.contains("win10") || lower.contains("win7");
@@ -105,13 +112,13 @@ public class Detector {
             boolean hasLinuxDirs = false, hasEfi = false;
             long maxFile = 0;
             for (Iso9660.Entry e : entries) {
-                String p = e.path.toLowerCase();
+                String p = e.path.toLowerCase(java.util.Locale.ROOT);
                 if (p.equals("bootmgr") || p.equals("bootmgr.efi")) hasBootmgr = true;
                 if (p.equals("setup.exe")) hasSetup = true;
                 if (p.startsWith("sources/")) hasSources = true;
                 if (p.startsWith("casper/") || p.startsWith("live/") || p.startsWith("isolinux/")
                         || p.startsWith("arch/") || p.startsWith("boot/grub")) hasLinuxDirs = true;
-                if (p.contains("efi/boot/bootx64.efi") || p.contains("efi/boot/bootaa64.efi")) hasEfi = true;
+                if (!e.dir && isEfiLoader(p)) hasEfi = true;
                 if (!e.dir && e.size > maxFile) maxFile = e.size;
             }
             if (hasBootmgr && (hasSetup || hasSources)) windows = true;
@@ -121,7 +128,7 @@ public class Detector {
             // so it can be written either as DD image or as copied files.
             try {
                 byte[] mbr = Iso9660.readAt(src, 0, 512);
-                if (mbr != null && (mbr[510] & 0xFF) == 0x55
+                if (mbr != null && mbr.length == 512 && (mbr[510] & 0xFF) == 0x55
                         && (mbr[511] & 0xFF) == 0xAA) {
                     for (int e = 446; e < 510; e += 16) {
                         int type = mbr[e + 4] & 0xFF;
@@ -141,9 +148,9 @@ public class Detector {
                 r.scheme = "MBR";
                 r.fs = "FAT32";
                 r.target = "UEFI";
-                if (maxFile >= 0xFFFFFFFFL) {
-                    r.noteAr = "تنبيه: داخل الصورة ملف أكبر من 4GB (install.wim غالبًا) لا يقبله FAT32؛ قد يفشل وضع ويندوز. جرّب صورة فيها install.esd أو قسّم wim أولًا.";
-                    r.noteEn = "Warning: the image contains a file over 4GB (usually install.wim) which FAT32 cannot hold; Windows mode may fail. Use an image with install.esd or split the wim first.";
+                if (maxFile > 0xFFFFFFFFL) {
+                    r.noteAr = "سيُقسّم ملف install.wim الكبير تلقائيًا إذا كانت صيغته مدعومة. يتوقف الفحص قبل المسح إذا تعذّر تخزين أحد الملفات على FAT32.";
+                    r.noteEn = "Supported large install.wim files split automatically. Preflight stops before erasing if any file cannot fit FAT32.";
                 } else {
                     r.noteAr = "وضع ويندوز: تُهيأ الفلاشة FAT32 وتُنسخ ملفات التثبيت لتقلع UEFI. الكتابة المباشرة Raw لا تُقلع ويندوز.";
                     r.noteEn = "Windows mode: the drive is formatted FAT32 and setup files are copied for UEFI boot. Raw write does not boot Windows.";
