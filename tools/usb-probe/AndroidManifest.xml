@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ali.barqprobe">
+    <uses-feature android:name="android.hardware.usb.host" />
+    <application android:label="برق • فحص USB" android:allowBackup="false">
+        <activity android:name=".Probe" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

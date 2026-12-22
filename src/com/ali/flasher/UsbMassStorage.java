@@ -33,6 +33,10 @@ public class UsbMassStorage implements BlockIO {
     private static final int MAX_ATTEMPTS = 12;
     private static final long SYNC_EVERY_BYTES = 8L * 1024 * 1024;
 
+    private static final java.util.Set<Integer> active = java.util.Collections.synchronizedSet(
+            new java.util.HashSet<Integer>());
+    private boolean closed;
+    private StringBuilder trace;
     private final UsbManager mgr;
     private UsbDevice device;
     private UsbDeviceConnection conn;
@@ -75,6 +79,42 @@ public class UsbMassStorage implements BlockIO {
     }
 
     public static UsbMassStorage open(UsbManager mgr, UsbDevice d) throws IOException {
+        return open(mgr,d,null);
+    }
+
+    /** Read-only diagnostic. Never export serial numbers or sector contents. */
+    public static String diagnose(UsbManager mgr, UsbDevice d) {
+        StringBuilder log=new StringBuilder(String.format(java.util.Locale.ROOT,
+                "USB %04X:%04X\n",d.getVendorId(),d.getProductId()));
+        UsbMassStorage io=null;
+        try {
+            io=open(mgr,d,log);
+            log.append("Blocks=").append(io.totalBlocks).append(" size=").append(io.blockSize).append('\n');
+            byte[] read=new byte[10];
+            read[0]=0x28; read[8]=1;
+            io.exec(read,new byte[io.blockSize],0,io.blockSize,true);
+            log.append("Sector 0 read OK");
+        } catch(IOException | RuntimeException e) {
+            log.append("\n").append(e.getMessage());
+        } finally {
+            if(io!=null) io.close();
+        }
+        return log.toString();
+    }
+
+    private static UsbMassStorage open(UsbManager mgr, UsbDevice d, StringBuilder log) throws IOException {
+        int id=d.getDeviceId();
+        if(!active.add(id)) throw new IOException(S.t("الفلاشة مشغولة بفحص آخر. انتظر حتى يكتمل.",
+                "Drive is busy. Wait for the current probe to finish."));
+        try {
+            return claim(mgr,d,log);
+        } catch(IOException | RuntimeException e) {
+            active.remove(id);
+            throw e;
+        }
+    }
+
+    private static UsbMassStorage claim(UsbManager mgr, UsbDevice d, StringBuilder log) throws IOException {
         UsbInterface itf = findInterface(d);
         if (itf == null) throw new IOException("not a mass-storage device");
         if (itf.getInterfaceProtocol() != 80)
@@ -96,9 +136,10 @@ public class UsbMassStorage implements BlockIO {
         }
         UsbMassStorage s = new UsbMassStorage(mgr, d, conn, itf, in, out);
         try {
+            s.trace=log;
             s.init();
         } catch (IOException | RuntimeException e) {
-            s.close();
+            s.release();
             throw e;
         }
         return s;
@@ -109,6 +150,7 @@ public class UsbMassStorage implements BlockIO {
         byte[] buf = new byte[1];
         int r = conn.controlTransfer(0xA1, 0xFE, 0, iface.getId(), buf, 1, 5000);
         if (r == 1) maxLun = buf[0] & 0xFF;
+        if(trace!=null) trace.append("Max LUN=").append(maxLun).append(" result=").append(r).append('\n');
         IOException last = null;
         for (int l = 0; l <= Math.min(maxLun, 15); l++) {
             lun = l;
@@ -130,6 +172,7 @@ public class UsbMassStorage implements BlockIO {
         cb[0] = 0x12; cb[4] = 36;
         byte[] data = new byte[36];
         exec(cb, data, 0, 36, true);
+        if(trace!=null) trace.append("Device type=").append(data[0]&31).append(" qualifier=").append((data[0]&255)>>5).append('\n');
         vendor = ascii(data, 8, 8);
         product = ascii(data, 16, 16);
     }
@@ -258,6 +301,13 @@ public class UsbMassStorage implements BlockIO {
     /** Execute one SCSI command via BOT. data may be null when len==0. */
     private synchronized void exec(byte[] cb, byte[] data, int off, int len, boolean in)
             throws IOException {
+        if(closed) throw new IOException("USB closed");
+        if(trace!=null) {
+            int op=cb[0]&255;
+            if(!(op==0 || op==0x12 || op==0x25 || op==0x9e || op==0x28) || (!in && len!=0))
+                throw new IOException("Read-only probe");
+            trace.append("LUN ").append(lun).append(" ").append(SenseError.commandName(op)).append(" ");
+        }
         int myTag = tag++;
         ByteBuffer cbw = ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN);
         cbw.putInt(CBW_SIGNATURE);
@@ -325,7 +375,15 @@ public class UsbMassStorage implements BlockIO {
             throw new IOException("bad CSW signature or tag");
         }
         int status = csw[12] & 0xFF;
-        if (status == 1) throw requestSense(cb[0]&255);
+        if(trace!=null) {
+            if(incomplete!=null) trace.append(incomplete).append(" ");
+            trace.append("CSW=").append(status).append(" residue=").append(bb.getInt(8)).append('\n');
+        }
+        if (status == 1) {
+            IOException error=requestSense(cb[0]&255);
+            if(trace!=null) trace.append(error.getMessage()).append('\n');
+            throw error;
+        }
         if (incomplete != null || status != 0 || bb.getInt(8) != 0) {
             resetRecovery();
             if (incomplete != null) throw new IOException(incomplete);
@@ -461,6 +519,7 @@ public class UsbMassStorage implements BlockIO {
      */
     private synchronized void transfer(boolean in, long lba, byte[] buf, int off, int len)
             throws IOException {
+        if(closed) throw new IOException("USB closed");
         int blocks = len / blockSize;
         int doneBlocks = 0;
         while (doneBlocks < blocks) {
@@ -592,7 +651,14 @@ public class UsbMassStorage implements BlockIO {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if(closed) return;
+        closed=true;
+        release();
+        active.remove(device.getDeviceId());
+    }
+
+    private void release() {
         try { conn.releaseInterface(iface); } catch (Exception ignored) { }
         try { conn.close(); } catch (Exception ignored) { }
     }
