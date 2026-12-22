@@ -136,13 +136,27 @@ public class UsbMassStorage implements BlockIO {
 
     private static final class SenseError extends IOException {
         final int key, asc, qualifier;
-        SenseError(int key, int asc, int qualifier) {
-            super(message(key,asc,qualifier));
+        SenseError(int op, int key, int asc, int qualifier) {
+            super(message(key,asc,qualifier) + " [" + commandName(op) + "]");
             this.key=key; this.asc=asc; this.qualifier=qualifier;
         }
+        private static String commandName(int op) {
+            switch (op) {
+                case 0: return "TEST UNIT READY";
+                case 0x12: return "INQUIRY";
+                case 0x25: return "READ CAPACITY(10)";
+                case 0x9e: return "READ CAPACITY(16)";
+                case 0x28: return "READ(10)";
+                case 0x2a: return "WRITE(10)";
+                default: return "opcode " + Integer.toHexString(op);
+            }
+        }
+        boolean noDetails() { return key==0 && asc==0 && qualifier==0; }
         boolean absent() { return key==2 && asc==0x3a; }
         private static String message(int key,int asc,int q) {
             String code=String.format(java.util.Locale.ROOT," (SCSI %02X/%02X/%02X)",key,asc,q);
+            if (key==0 && asc==0 && q==0)
+                return S.t("فشل الأمر دون تفاصيل من الفلاشة","Drive returned no error details")+code;
             if (key==2 && asc==0x3a)
                 return S.t("وحدة USB لا ترى وسيط تخزين. أعد توصيل الفلاشة وتحقق من محوّل OTG.",
                         "USB device reports no media. Reconnect the drive and check the OTG adapter.")+code;
@@ -157,7 +171,8 @@ public class UsbMassStorage implements BlockIO {
 
     private void waitReady() throws IOException {
         boolean unsupported=false;
-        int transportFailures=0;
+        int transportFailures=0, readyUnknown=0, capacityUnknown=0;
+        boolean extended=false;
         for(int attempt=0; ; attempt++) {
             if(Thread.currentThread().isInterrupted()) throw new IOException("cancelled");
             try {
@@ -165,13 +180,22 @@ public class UsbMassStorage implements BlockIO {
                     try {
                         exec(new byte[6],null,0,0,false);
                     } catch(SenseError e) {
-                        if(e.key!=5 || (e.asc!=0x20 && e.asc!=0x24)) throw e;
+                        if(e.noDetails()) {
+                            if(++readyUnknown<2) throw e;
+                        } else if(e.key!=5 || (e.asc!=0x20 && e.asc!=0x24)) throw e;
                         // Some bridges reject TEST UNIT READY. Require a real sector read.
                         unsupported=true;
                     }
                 }
-                readCapacity();
-                if(unsupported) {
+                try {
+                    readCapacity(extended);
+                } catch(SenseError e) {
+                    if(extended || !e.noDetails() || ++capacityUnknown<2) throw e;
+                    // Never infer capacity from a failed command.
+                    extended=true;
+                    readCapacity(true);
+                }
+                if(unsupported || extended) {
                     byte[] read=new byte[10];
                     read[0]=0x28; read[8]=1;
                     exec(read,new byte[blockSize],0,blockSize,true);
@@ -180,7 +204,7 @@ public class UsbMassStorage implements BlockIO {
             } catch(SenseError e) {
                 boolean transientState=e.key==6 || e.key==11 || e.key==0 ||
                         (e.key==2 && e.asc==4 && (e.qualifier==0 || e.qualifier==1 || e.qualifier==7));
-                int retries=e.absent()?2:transientState?29:0;
+                int retries=e.noDetails()?2:e.absent()?2:transientState?29:0;
                 if(attempt>=retries) throw e;
             } catch(IOException e) {
                 if(++transportFailures>=3 || attempt>=29)
@@ -191,14 +215,17 @@ public class UsbMassStorage implements BlockIO {
         }
     }
 
-    private void readCapacity() throws IOException {
-        byte[] cb = new byte[10];
-        cb[0] = 0x25;
-        byte[] data = new byte[8];
-        exec(cb, data, 0, 8, true);
-        ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
-        long lastLba = bb.getInt(0) & 0xFFFFFFFFL;
-        blockSize = bb.getInt(4);
+    private void readCapacity(boolean extended) throws IOException {
+        long lastLba = 0xffffffffL;
+        if (!extended) {
+            byte[] cb = new byte[10];
+            cb[0] = 0x25;
+            byte[] data = new byte[8];
+            exec(cb, data, 0, 8, true);
+            ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
+            lastLba = bb.getInt(0) & 0xFFFFFFFFL;
+            blockSize = bb.getInt(4);
+        }
         if (lastLba == 0xFFFFFFFFL) {
             // READ CAPACITY(16)
             byte[] cb16 = new byte[16];
@@ -298,7 +325,7 @@ public class UsbMassStorage implements BlockIO {
             throw new IOException("bad CSW signature or tag");
         }
         int status = csw[12] & 0xFF;
-        if (status == 1) throw requestSense();
+        if (status == 1) throw requestSense(cb[0]&255);
         if (incomplete != null || status != 0 || bb.getInt(8) != 0) {
             resetRecovery();
             if (incomplete != null) throw new IOException(incomplete);
@@ -315,7 +342,7 @@ public class UsbMassStorage implements BlockIO {
         return conn.bulkTransfer(ep, buf, off, len, timeoutMs);
     }
 
-    private IOException requestSense() {
+    private IOException requestSense(int op) {
         // One DATA-IN packet, then CSW. A short descriptor response is valid.
         int myTag=tag++;
         ByteBuffer cbw=ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN);
@@ -329,9 +356,9 @@ public class UsbMassStorage implements BlockIO {
             if(count==13 && csw.getInt(0)==CSW_SIGNATURE && csw.getInt(4)==myTag && reply[12]==0) {
                 int format=data[0]&127;
                 if((format==0x70 || format==0x71) && got>=14 && (data[7]&255)>=6)
-                    return new SenseError(data[2]&15,data[12]&255,data[13]&255);
+                    return new SenseError(op,data[2]&15,data[12]&255,data[13]&255);
                 if((format==0x72 || format==0x73) && got>=8)
-                    return new SenseError(data[1]&15,data[2]&255,data[3]&255);
+                    return new SenseError(op,data[1]&15,data[2]&255,data[3]&255);
             }
         }
         resetRecovery();
