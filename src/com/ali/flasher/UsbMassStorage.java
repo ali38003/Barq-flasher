@@ -77,6 +77,9 @@ public class UsbMassStorage implements BlockIO {
     public static UsbMassStorage open(UsbManager mgr, UsbDevice d) throws IOException {
         UsbInterface itf = findInterface(d);
         if (itf == null) throw new IOException("not a mass-storage device");
+        if (itf.getInterfaceProtocol() != 80)
+            throw new IOException(S.t("نوع اتصال وحدة التخزين غير مدعوم. يلزم USB BOT.",
+                    "Unsupported storage protocol. USB BOT is required."));
         UsbEndpoint in = null, out = null;
         for (int i = 0; i < itf.getEndpointCount(); i++) {
             UsbEndpoint ep = itf.getEndpoint(i);
@@ -94,7 +97,7 @@ public class UsbMassStorage implements BlockIO {
         UsbMassStorage s = new UsbMassStorage(mgr, d, conn, itf, in, out);
         try {
             s.init();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             s.close();
             throw e;
         }
@@ -107,14 +110,15 @@ public class UsbMassStorage implements BlockIO {
         int r = conn.controlTransfer(0xA1, 0xFE, 0, iface.getId(), buf, 1, 5000);
         if (r == 1) maxLun = buf[0] & 0xFF;
         IOException last = null;
-        for (int l = 0; l <= Math.min(maxLun, 7); l++) {
+        for (int l = 0; l <= Math.min(maxLun, 15); l++) {
             lun = l;
             try {
                 inquiry();
                 waitReady();
-                readCapacity();
-                if (totalBlocks > 0) return;
+                return;
             } catch (IOException e) {
+                if (Thread.currentThread().isInterrupted()) throw e;
+                if (!(e instanceof SenseError) || !((SenseError)e).absent()) throw e;
                 last = e;
             }
         }
@@ -130,17 +134,61 @@ public class UsbMassStorage implements BlockIO {
         product = ascii(data, 16, 16);
     }
 
-    private void waitReady() throws IOException {
-        for (int i = 0; i < 20; i++) {
-            try {
-                exec(new byte[6], null, 0, 0, false); // TEST UNIT READY
-                return;
-            } catch (IOException e) {
-                requestSense();
-                sleep(250);
-            }
+    private static final class SenseError extends IOException {
+        final int key, asc, qualifier;
+        SenseError(int key, int asc, int qualifier) {
+            super(message(key,asc,qualifier));
+            this.key=key; this.asc=asc; this.qualifier=qualifier;
         }
-        throw new IOException("device not ready (no card inserted?)");
+        boolean absent() { return key==2 && asc==0x3a; }
+        private static String message(int key,int asc,int q) {
+            String code=String.format(java.util.Locale.ROOT," (SCSI %02X/%02X/%02X)",key,asc,q);
+            if (key==2 && asc==0x3a)
+                return S.t("وحدة USB لا ترى وسيط تخزين. أعد توصيل الفلاشة وتحقق من محوّل OTG.",
+                        "USB device reports no media. Reconnect the drive and check the OTG adapter.")+code;
+            if (key==2 && asc==4)
+                return S.t("الفلاشة غير جاهزة. انتظر قليلًا وتحقق من الطاقة واتصال OTG.",
+                        "Drive not ready. Check power and OTG connection, then retry.")+code;
+            if (key==7) return S.t("وحدة التخزين محمية ضد الكتابة","Drive is write protected")+code;
+            if (key==3 || key==4) return S.t("خطأ في الوسيط أو وحدة التخزين","Media or hardware error")+code;
+            return S.t("رفضت وحدة USB الأمر","USB storage command failed")+code;
+        }
+    }
+
+    private void waitReady() throws IOException {
+        boolean unsupported=false;
+        int transportFailures=0;
+        for(int attempt=0; ; attempt++) {
+            if(Thread.currentThread().isInterrupted()) throw new IOException("cancelled");
+            try {
+                if(!unsupported) {
+                    try {
+                        exec(new byte[6],null,0,0,false);
+                    } catch(SenseError e) {
+                        if(e.key!=5 || (e.asc!=0x20 && e.asc!=0x24)) throw e;
+                        // Some bridges reject TEST UNIT READY. Require a real sector read.
+                        unsupported=true;
+                    }
+                }
+                readCapacity();
+                if(unsupported) {
+                    byte[] read=new byte[10];
+                    read[0]=0x28; read[8]=1;
+                    exec(read,new byte[blockSize],0,blockSize,true);
+                }
+                return;
+            } catch(SenseError e) {
+                boolean transientState=e.key==6 || e.key==11 || e.key==0 ||
+                        (e.key==2 && e.asc==4 && (e.qualifier==0 || e.qualifier==1 || e.qualifier==7));
+                int retries=e.absent()?2:transientState?29:0;
+                if(attempt>=retries) throw e;
+            } catch(IOException e) {
+                if(++transportFailures>=3 || attempt>=29)
+                    throw new IOException(S.t("تعذر الاتصال بالفلاشة. تحقق من OTG والطاقة. ",
+                            "USB communication failed. Check OTG and power. ")+e.getMessage(),e);
+            }
+            sleep(attempt<4?200:400);
+        }
     }
 
     private void readCapacity() throws IOException {
@@ -151,7 +199,6 @@ public class UsbMassStorage implements BlockIO {
         ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
         long lastLba = bb.getInt(0) & 0xFFFFFFFFL;
         blockSize = bb.getInt(4);
-        if (blockSize <= 0 || blockSize > 65536) blockSize = 512;
         if (lastLba == 0xFFFFFFFFL) {
             // READ CAPACITY(16)
             byte[] cb16 = new byte[16];
@@ -162,8 +209,9 @@ public class UsbMassStorage implements BlockIO {
             ByteBuffer b2 = ByteBuffer.wrap(d32).order(ByteOrder.BIG_ENDIAN);
             lastLba = b2.getLong(0);
             blockSize = b2.getInt(8);
-            if (blockSize <= 0 || blockSize > 65536) blockSize = 512;
         }
+        if(lastLba<=0 || lastLba>0xffffffffL || (blockSize!=512 && blockSize!=4096))
+            throw new IOException(S.t("سعة أو حجم قطاع غير مدعوم","Unsupported drive capacity or sector size")+" ("+lastLba+", "+blockSize+")");
         totalBlocks = lastLba + 1;
     }
 
@@ -198,6 +246,7 @@ public class UsbMassStorage implements BlockIO {
             resetRecovery();
             throw new IOException("CBW write failed (r=" + cbwR + ")");
         }
+        String incomplete = null;
         if (len > 0) {
             UsbEndpoint ep = in ? epIn : epOut;
             int done = 0;
@@ -205,6 +254,14 @@ public class UsbMassStorage implements BlockIO {
             while (done < len) {
                 int chunk = Math.min(len - done, MAX_BULK_CHUNK);
                 int n = bulk(ep, data, off + done, chunk);
+                if (in && (cb[0] == 0x25 || cb[0] == (byte)0x9e) && n != chunk) {
+                    // A stall or short packet ends DATA-IN. The next packet may be
+                    // the CSW, never append it to a partial capacity response.
+                    if (n < 0) clearHalt(epIn);
+                    incomplete = "READ CAPACITY(" + cb.length + ") "
+                            + Math.max(0,n) + "/" + len + " (USB=" + n + ")";
+                    break;
+                }
                 if (n < 0) {
                     resetRecovery();
                     throw new IOException("data phase failed at " + done + "/" + len
@@ -222,28 +279,30 @@ public class UsbMassStorage implements BlockIO {
             }
         }
         byte[] csw = new byte[13];
-        int n = bulk(epIn, csw, 0, 13);
+        int statusTimeout = incomplete == null ? TIMEOUT_MS : 1500;
+        int n = bulk(epIn, csw, 0, 13, statusTimeout);
         if (n != 13) {
             // One retry after clearing halt, per BOT spec. Never send the next
             // CBW until this CSW is consumed or the pipe has been reset.
             clearHalt(epIn);
             sleep(100);
-            n = bulk(epIn, csw, 0, 13);
+            n = bulk(epIn, csw, 0, 13, statusTimeout);
             if (n != 13) {
                 resetRecovery();
-                throw new IOException("CSW read failed (r=" + n + ")");
+                throw new IOException((incomplete == null ? "" : incomplete + " ") + "CSW read failed (r=" + n + ")");
             }
         }
         ByteBuffer bb = ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN);
-        if (bb.getInt(0) != CSW_SIGNATURE) {
+        if (bb.getInt(0) != CSW_SIGNATURE || bb.getInt(4) != myTag) {
             resetRecovery();
-            throw new IOException("bad CSW signature");
+            throw new IOException("bad CSW signature or tag");
         }
         int status = csw[12] & 0xFF;
-        if (status != 0) {
-            String sense = requestSense();
-            if (status == 2) resetRecovery();
-            throw new IOException("SCSI error status=" + status + " " + sense);
+        if (status == 1) throw requestSense();
+        if (incomplete != null || status != 0 || bb.getInt(8) != 0) {
+            resetRecovery();
+            if (incomplete != null) throw new IOException(incomplete);
+            throw new IOException("invalid USB CSW status/residue: "+status+"/"+bb.getInt(8));
         }
     }
 
@@ -256,30 +315,27 @@ public class UsbMassStorage implements BlockIO {
         return conn.bulkTransfer(ep, buf, off, len, timeoutMs);
     }
 
-    private String requestSense() {
-        try {
-            byte[] cb = new byte[6];
-            cb[0] = 0x03; cb[4] = 18;
-            byte[] data = new byte[18];
-            // direct exec without recursion into error path
-            int myTag = tag++;
-            ByteBuffer cbw = ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN);
-            cbw.putInt(CBW_SIGNATURE); cbw.putInt(myTag); cbw.putInt(18);
-            cbw.put((byte) 0x80); cbw.put((byte) lun); cbw.put((byte) 6); cbw.put(cb);
-            if (bulk(epOut, cbw.array(), 0, 31) != 31) return "";
-            int got = 0;
-            while (got < 18) {
-                int n = bulk(epIn, data, got, 18 - got);
-                if (n <= 0) break;
-                got += n;
+    private IOException requestSense() {
+        // One DATA-IN packet, then CSW. A short descriptor response is valid.
+        int myTag=tag++;
+        ByteBuffer cbw=ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN);
+        cbw.putInt(CBW_SIGNATURE).putInt(myTag).putInt(18);
+        cbw.put((byte)0x80).put((byte)lun).put((byte)6).put(new byte[]{3,0,0,0,18,0});
+        byte[] data=new byte[18], reply=new byte[13];
+        if(bulk(epOut,cbw.array(),0,31)==31) {
+            int got=bulk(epIn,data,0,data.length);
+            int count=bulk(epIn,reply,0,reply.length);
+            ByteBuffer csw=ByteBuffer.wrap(reply).order(ByteOrder.LITTLE_ENDIAN);
+            if(count==13 && csw.getInt(0)==CSW_SIGNATURE && csw.getInt(4)==myTag && reply[12]==0) {
+                int format=data[0]&127;
+                if((format==0x70 || format==0x71) && got>=14 && (data[7]&255)>=6)
+                    return new SenseError(data[2]&15,data[12]&255,data[13]&255);
+                if((format==0x72 || format==0x73) && got>=8)
+                    return new SenseError(data[1]&15,data[2]&255,data[3]&255);
             }
-            byte[] csw = new byte[13];
-            bulk(epIn, csw, 0, 13);
-            int key = data[2] & 0x0F, asc = data[12] & 0xFF, ascq = data[13] & 0xFF;
-            return "sense key=" + key + " asc=" + asc + "/" + ascq;
-        } catch (Exception e) {
-            return "";
         }
+        resetRecovery();
+        return new IOException("USB REQUEST SENSE failed");
     }
 
     /** CLEAR_FEATURE(ENDPOINT_HALT) — public API has no clearHalt(). */
@@ -313,9 +369,7 @@ public class UsbMassStorage implements BlockIO {
         }
     }
 
-    /** Full reconnect: release + close, re-find the device (it may have
-     *  re-enumerated with a new id after a stall/power dip), reopen,
-     *  re-claim the interface and re-initialise. Returns success. */
+    /** Never continue a transfer on a different device or logical unit. */
     private synchronized boolean reconnect() {
         try { conn.releaseInterface(iface); } catch (Exception ignored) { }
         try { conn.close(); } catch (Exception ignored) { }
@@ -339,22 +393,22 @@ public class UsbMassStorage implements BlockIO {
         transferBytes = 16 * 1024;
         successStreak = 0;
         bytesSinceSync = 0;
+        int oldLun = lun, oldSize = blockSize;
+        long oldBlocks = totalBlocks;
         try {
-            init();
-            return totalBlocks > 0;
+            waitReady();
+            return lun == oldLun && blockSize == oldSize && totalBlocks == oldBlocks;
         } catch (IOException e) {
             return false;
         }
     }
 
     private UsbDevice findCurrentDevice() {
-        UsbDevice match = null;
         for (UsbDevice d : mgr.getDeviceList().values()) {
-            if (d.getDeviceId() == device.getDeviceId()) return d;
-            if (d.getVendorId() == vendorId && d.getProductId() == productId
-                    && isMassStorage(d)) match = d;
+            if (d.getDeviceId() == device.getDeviceId() && d.getVendorId() == vendorId
+                    && d.getProductId() == productId && isMassStorage(d)) return d;
         }
-        return match;
+        return null;
     }
 
     @Override public int blockSize() { return blockSize; }
@@ -434,11 +488,8 @@ public class UsbMassStorage implements BlockIO {
                     if (attempt >= 3 && (pipeDead || attempt % 3 == 0)) {
                         // Reset alone is not reviving the pipe: fully reopen.
                         if (!reconnect()) {
-                            // Drive may be physically unplugged: give Ali a
-                            // window to replug it; findCurrentDevice() picks
-                            // up the re-enumerated device automatically.
-                            sleep(3000);
-                            reconnect();
+                            throw new IOException(S.t("تعذّر تأكيد الفلاشة بعد انقطاع الاتصال",
+                                    "Cannot confirm the drive after USB reconnect"),e);
                         }
                         n = Math.min(n, Math.max(1, transferBytes / blockSize));
                     }
@@ -446,19 +497,16 @@ public class UsbMassStorage implements BlockIO {
                 }
             }
             if (!ok) {
-                String sense = requestSense();
                 throw new IOException(S.t(
                         "فشلت " + (in ? "القراءة" : "الكتابة") + " عند القطاع "
                                 + (lba + doneBlocks) + " بعد " + MAX_ATTEMPTS
                                 + " محاولات (أصغر حجم نقل " + (n * blockSize)
                                 + " بايت): " + (last != null ? last.getMessage() : "")
-                                + (sense.isEmpty() ? "" : " | " + sense)
                                 + " — افصل الفلاشة وركّبها ثم اضغط «استئناف من حيث توقف»، أو جرّب محوّل OTG آخر",
                         (in ? "Read" : "Write") + " failed at LBA " + (lba + doneBlocks)
                                 + " after " + MAX_ATTEMPTS + " attempts (smallest transfer "
                                 + (n * blockSize) + " B): "
                                 + (last != null ? last.getMessage() : "")
-                                + (sense.isEmpty() ? "" : " | " + sense)
                                 + " — replug the drive and tap Resume, or try another OTG adapter"));
             }
             doneBlocks += n;
@@ -489,7 +537,6 @@ public class UsbMassStorage implements BlockIO {
                 exec(new byte[6], null, 0, 0, false);
                 return;
             } catch (IOException e) {
-                requestSense();
                 sleep(400);
             }
         }
