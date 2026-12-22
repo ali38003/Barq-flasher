@@ -23,33 +23,35 @@ public class FlashEngine {
         /** Raw mode: bytes already written by a previous run; skip them in
          *  the image (hashing as we go) and continue from that offset. */
         public long resumeFromBytes = 0;
+        String resumeDigest;
+        NtfsVolume.Assets assets;
     }
 
     public static String sha256OfImage(Iso9660.Source src, Progress prog) throws Exception {
         Streams.Opened o = Streams.openImage(src);
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] buf = new byte[256 * 1024];
-        long done = 0;
-        int r;
-        while ((r = o.in.read(buf)) >= 0) {
-            md.update(buf, 0, r);
-            done += r;
-            if (prog != null) {
-                if (prog.isCancelled()) { o.in.close(); throw new IOException("cancelled"); }
-                prog.onProgress("hash", done, o.innerSize);
+        try (InputStream in = o.in) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[256 * 1024];
+            long done = 0;
+            int r;
+            while ((r = in.read(buf)) >= 0) {
+                checkCancelled(prog);
+                md.update(buf, 0, r);
+                done += r;
+                if (prog != null) prog.onProgress("hash", done, o.innerSize);
             }
+            return hex(md.digest());
         }
-        o.in.close();
-        return hex(md.digest());
     }
 
     /** Full format: zero the whole drive (slow; only when quick is off). */
     public static void zeroWholeDrive(BlockIO io, Progress prog) throws Exception {
         int bs = io.blockSize();
-        long total = io.totalBlocks() * (long) bs;
+        long total = checkedCapacity(io);
         byte[] zero = new byte[256 * 1024];
         long done = 0, lba = 0;
         while (done < total) {
+            checkCancelled(prog);
             int want = (int) Math.min(zero.length, total - done);
             int padded = want % bs == 0 ? want : want + bs - want % bs;
             io.write(lba, zero, 0, Math.min(padded, zero.length));
@@ -65,75 +67,83 @@ public class FlashEngine {
 
     public static void flashRaw(BlockIO io, Iso9660.Source src, Options opt, Progress prog)
             throws Exception {
-        if (!opt.quickFormat && opt.resumeFromBytes == 0) zeroWholeDrive(io, prog);
-        Streams.Opened o = Streams.openImage(src);
+        long capacity = checkedCapacity(io);
         int bs = io.blockSize();
-        long capacity = io.totalBlocks() * (long) bs;
-        if (o.innerSize > 0 && o.innerSize > capacity) {
-            o.in.close();
-            throw new IOException("image larger than drive");
-        }
+        int chunk = 256 * 1024;
+        byte[] buf = new byte[chunk];
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        int chunkBytes = 256 * 1024;
-        chunkBytes -= chunkBytes % bs;
-        byte[] buf = new byte[chunkBytes];
-        long written = 0;
-        long lba = 0;
-        if (opt.resumeFromBytes > 0) {
-            // Round down to a whole chunk: that chunk is rewritten, so a
-            // half-written chunk from the failed run is never trusted.
-            long resume = opt.resumeFromBytes - opt.resumeFromBytes % chunkBytes;
-            long skipped = 0;
-            while (skipped < resume) {
-                int want = (int) Math.min(chunkBytes, resume - skipped);
-                int filled = 0;
-                while (filled < want) {
-                    int r = o.in.read(buf, filled, want - filled);
-                    if (r < 0) { o.in.close(); throw new IOException("resume offset beyond image"); }
-                    filled += r;
-                }
-                md.update(buf, 0, filled);
-                skipped += filled;
-                if (prog != null) {
-                    if (prog.isCancelled()) { o.in.close(); throw new IOException("cancelled"); }
-                    prog.onProgress("resume", skipped, o.innerSize);
-                }
-            }
-            written = resume;
-            lba = resume / bs;
-        }
-        boolean eof = false;
-        while (!eof) {
-            int filled = 0;
-            while (filled < chunkBytes) {
-                int r = o.in.read(buf, filled, chunkBytes - filled);
-                if (r < 0) { eof = true; break; }
-                filled += r;
-            }
-            if (filled == 0) break;
-            md.update(buf, 0, filled);
-            int padded = filled;
-            if (padded % bs != 0) {
-                padded += bs - (padded % bs);
-                for (int i = filled; i < padded; i++) buf[i] = 0;
-            }
-            if ((written + filled) > capacity) {
-                o.in.close();
-                throw new IOException("image larger than drive");
-            }
-            io.write(lba, buf, 0, padded);
-            lba += padded / bs;
-            written += filled;
-            if (prog != null) {
-                if (prog.isCancelled()) { o.in.close(); throw new IOException("cancelled"); }
-                prog.onProgress("write", written, o.innerSize);
+        // Validate the decoded stream, including archive checksums, before erasing.
+        Streams.Opened scan = Streams.openImage(src);
+        long length = 0;
+        try (InputStream in = scan.in) {
+            if (scan.innerSize > capacity) throw new IOException("image larger than drive");
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                checkCancelled(prog);
+                if (n == 0) throw new IOException("source stalled");
+                if (n > capacity - length) throw new IOException("image larger than drive");
+                md.update(buf, 0, n);
+                length += n;
+                if (prog != null) prog.onProgress("hash", length, scan.innerSize);
             }
         }
-        o.in.close();
+        if (length == 0 || (scan.innerSize >= 0 && length != scan.innerSize))
+            throw new IOException("empty image or incorrect source length");
+        if (opt.resumeFromBytes < 0 || opt.resumeFromBytes > length ||
+                opt.resumeFromBytes % bs != 0 && opt.resumeFromBytes != length)
+            throw new IOException("invalid resume offset");
+        byte[] expected = md.digest();
+        String digest = hex(expected);
+        if (opt.resumeFromBytes > 0 && opt.resumeDigest != null && !digest.equals(opt.resumeDigest))
+            throw new IOException("resume source changed");
+        opt.resumeDigest = digest;
+        long resume = opt.resumeFromBytes;
+        byte[] previous = resume > 0 ? new byte[chunk] : null;
+        try (InputStream in = Streams.openImage(src).in) {
+            long written = 0;
+            while (written < length) {
+                checkCancelled(prog);
+                boolean compare = written < resume;
+                int n = (int) Math.min(chunk, (compare ? resume : length) - written);
+                int padded = (n + bs - 1) / bs * bs;
+                for (int off = 0; off < n;) {
+                    int r = in.read(buf, off, n - off);
+                    if (r <= 0) throw new IOException("image changed during write");
+                    off += r;
+                }
+                md.update(buf, 0, n);
+                if (written + n == length &&
+                        (in.read() != -1 || !MessageDigest.isEqual(expected, md.digest())))
+                    throw new IOException("image changed during write");
+                checkCancelled(prog);
+                if (compare) {
+                    io.read(written / bs, previous, 0, padded);
+                    for (int k = 0; k < n; k++)
+                        if (previous[k] != buf[k]) throw new IOException("resume data mismatch");
+                } else {
+                    if (written == 0 && !opt.quickFormat) zeroWholeDrive(io, prog);
+                    checkCancelled(prog);
+                    java.util.Arrays.fill(buf, n, padded, (byte) 0);
+                    io.write(written / bs, buf, 0, padded);
+                }
+                written += n;
+                if (prog != null) prog.onProgress(compare ? "resume" : "write", written, length);
+            }
+        }
         io.sync();
-        if (opt.verify) {
-            verifyRaw(io, written, md.digest(), prog);
-        }
+        if (opt.verify) verifyRaw(io, length, expected, prog);
+    }
+
+    private static void checkCancelled(Progress prog) throws IOException {
+        if (prog != null && prog.isCancelled()) throw new IOException("cancelled");
+    }
+
+    private static long checkedCapacity(BlockIO io) throws IOException {
+        int bs = io.blockSize();
+        long blocks = io.totalBlocks();
+        if ((bs != 512 && bs != 4096) || blocks <= 0 || blocks > Long.MAX_VALUE / bs)
+            throw new IOException("unsupported drive geometry");
+        return blocks * bs;
     }
 
     private static void verifyRaw(BlockIO io, long bytes, byte[] expectedHash, Progress prog)
@@ -178,30 +188,80 @@ public class FlashEngine {
                     "وضع ISO/ويندوز يحتاج ملف ISO غير مضغوط لنسخ ملفاته؛ المضغوط يشتغل بوضع DD.",
                     "ISO/Windows mode needs a plain uncompressed ISO to copy its files; compressed images work in DD mode."));
         List<Iso9660.Entry> entries = Iso9660.list(src);
+        SwmPreflight.validate(src, entries);
+        BootReport report = BootReport.scan(src, entries);
+        if (report.failed != 0) throw new IOException(report.text(S.ar));
+        long capacity = checkedCapacity(io);
+        checkCancelled(prog);
         long total = 0;
         boolean hasEfiBoot = false;
         boolean exfat = "exFAT".equalsIgnoreCase(opt.fs);
+        boolean ntfs = "NTFS".equalsIgnoreCase(opt.fs);
+        if (!ntfs && !exfat) entries = WimSplit.prepare(src, entries);
+        if (io.blockSize() != 512 && (exfat || opt.persistenceBytes > 0))
+            throw new IOException("exFAT ISO and persistence need 512-byte sectors");
+        if (opt.persistenceBytes < 0 || opt.persistenceBytes > capacity ||
+                opt.persistenceBytes % 512 != 0) throw new IOException("invalid persistence size");
+        java.util.Set<String> paths = new java.util.HashSet<>();
         for (Iso9660.Entry e : entries) {
+            if (!paths.add(e.path.toLowerCase(java.util.Locale.ROOT)))
+                throw new IOException("duplicate ISO path: " + e.path);
             if (!e.dir) {
-                if (!exfat && e.size >= 0xFFFFFFFFL)
-                    throw new IOException("file over 4GB cannot fit FAT32: " + e.path);
+                if (e.size > capacity - total) throw new IOException("drive too small for ISO");
+                if (!exfat && !ntfs && e.size > 0xFFFFFFFFL)
+                    throw new IOException(e.path + " (" + e.size + " bytes) " + S.t(
+                            "يتجاوز حد FAT32. استخدم أجزاء SWM جاهزة لملف install.wim.",
+                            "exceeds FAT32 limit. For install.wim use pre-split SWM files."));
                 total += e.size;
-                String p = e.path.toLowerCase();
-                if (p.contains("efi/boot/bootx64.efi") || p.contains("efi/boot/bootaa64.efi"))
+                if (Detector.isEfiLoader(e.path))
                     hasEfiBoot = true;
             }
         }
-        long capacity = io.totalBlocks() * (long) io.blockSize();
-        if (total + opt.persistenceBytes > capacity - 64L * 1024 * 1024)
+        if (Detector.MODE_WINDOWS.equals(opt.mode) && !hasEfiBoot)
+            throw new IOException(S.t("صورة ويندوز تفتقد ملف إقلاع UEFI", "Windows image lacks a UEFI loader"));
+        if (ntfs) {
+            if (!hasEfiBoot) throw new IOException("Windows UEFI bootloader required");
+            NtfsSetup.install(io, new LayoutProbe(io), src, entries, opt, prog);
+            return;
+        }
+        if (total == 0) throw new IOException("ISO has no usable files");
+        if (total > capacity - opt.persistenceBytes - 64L * 1024 * 1024)
             throw new IOException("drive too small for ISO files + persistence");
+        checkCancelled(prog);
+        // Exercise allocation, directory limits and source reads on a discard-only
+        // device first. The same filesystem code accounts for patched boot files.
+        LayoutProbe probe = new LayoutProbe(io);
+        Progress scanning = prog == null ? null : new Progress() {
+            long previous;
+            public boolean isCancelled() { return prog.isCancelled(); }
+            public void onProgress(String phase, long done, long size) {
+                if (done - previous >= 1024 * 1024 || done == size) {
+                    previous = done;
+                    prog.onProgress("hash", done, size);
+                }
+            }
+        };
+        copyIso(probe, src, opt, scanning, entries, total, exfat, null);
+        checkCancelled(prog);
+        if (probe.totalBlocks() != io.totalBlocks() || probe.blockSize() != io.blockSize())
+            throw new IOException("drive geometry changed");
         if (!opt.quickFormat) zeroWholeDrive(io, prog);
         if (prog != null) prog.onProgress("format", 0, 1);
+        IsoVerifier verifier = opt.verify ? new IsoVerifier() : null;
+        copyIso(io, src, opt, prog, entries, total, exfat, verifier);
+        if (!hasEfiBoot && prog != null)
+            prog.onProgress("warn-no-efi", total, total);
+        io.sync();
+        if (verifier != null) verifier.verify(io, exfat, prog);
+    }
+
+    private static void copyIso(BlockIO io, Iso9660.Source src, Options opt, Progress prog,
+            List<Iso9660.Entry> entries, long total, boolean exfat, IsoVerifier verifier)
+            throws Exception {
         long[] done = new long[1];
         if (exfat) {
             // User chose exFAT (e.g. install.wim > 4GB). Honest limit: many
             // UEFI firmwares cannot boot exFAT; the UI warns before flashing.
-            if (io.blockSize() != 512)
-                throw new IOException("exFAT ISO mode needs 512-byte sectors");
             long[] parts = opt.persistenceBytes > 0
                     ? Fat32.writeTwoPartitionTable(io, opt.gpt, 0x07, opt.label,
                             opt.persistenceLabel,
@@ -212,6 +272,7 @@ public class FlashEngine {
             ExFatWriter writer = new ExFatWriter(io, Fat32.PART_START,
                     partSectors, opt.label, opt.clusterKb);
             for (Iso9660.Entry e : entries) {
+                checkCancelled(prog);
                 if (e.dir) {
                     writer.ensureDir(e.path);
                 } else {
@@ -220,7 +281,9 @@ public class FlashEngine {
                     String name = slash < 0 ? e.path : e.path.substring(slash + 1);
                     InputStream in = entryStream(src, e, opt);
                     try {
-                        writer.addFile(dir, name, entrySize(e, opt, in), in,
+                        long size = entrySize(e, opt, in);
+                        if (verifier != null) in = verifier.track(e.path, size, in);
+                        writer.addFile(dir, name, size, in,
                                 prog, done, total);
                     } finally {
                         in.close();
@@ -228,13 +291,11 @@ public class FlashEngine {
                 }
             }
             writer.finish();
-            if (parts != null) writePersistence(io, parts[2], parts[3], opt, prog);
+            if (parts != null && !(io instanceof LayoutProbe)) writePersistence(io, parts[2], parts[3], opt, prog);
         } else {
             Fat32.Layout layout;
             long[] parts = null;
             if (opt.persistenceBytes > 0) {
-                if (io.blockSize() != 512)
-                    throw new IOException("persistence partition needs 512-byte sectors");
                 parts = Fat32.writeTwoPartitionTable(io, opt.gpt, 0x0C, opt.label,
                         opt.persistenceLabel, opt.persistenceBytes / 512);
                 layout = Fat32.formatAt(io, parts[0], parts[1], opt.label,
@@ -245,12 +306,15 @@ public class FlashEngine {
             }
             Fat32.Writer writer = new Fat32.Writer(io, layout);
             for (Iso9660.Entry e : entries) {
+                checkCancelled(prog);
                 if (e.dir) {
                     writer.ensureDir(e.path);
                 } else {
                     InputStream in = entryStream(src, e, opt);
                     try {
-                        writer.addFile(e.path, entrySize(e, opt, in), in,
+                        long size = entrySize(e, opt, in);
+                        if (verifier != null) in = verifier.track(e.path, size, in);
+                        writer.addFile(e.path, size, in,
                                 prog, done, total);
                     } finally {
                         in.close();
@@ -258,21 +322,26 @@ public class FlashEngine {
                 }
             }
             writer.finish();
-            if (parts != null) writePersistence(io, parts[2], parts[3], opt, prog);
+            if (parts != null && !(io instanceof LayoutProbe)) writePersistence(io, parts[2], parts[3], opt, prog);
         }
-        if (!hasEfiBoot && prog != null)
-            prog.onProgress("warn-no-efi", done[0], total);
-        if (opt.verify) {
-            // Spot-verify: re-read first 1MiB of the largest file from the drive
-            // is complex via FAT; instead verify partition + boot sector signatures.
-            byte[] sec = new byte[io.blockSize()];
-            io.read(Fat32.PART_START, sec, 0, sec.length);
-            boolean sigOk = exfat
-                    ? new String(sec, 3, 5).equals("EXFAT")
-                    : new String(sec, 82, 5).equals("FAT32");
-            if (!sigOk)
-                throw new IOException("verify failed: " + opt.fs + " boot sector missing");
-            if (prog != null) prog.onProgress("verify", total, total);
+    }
+
+    /** Never holds a reference to the physical device. FSInfo reads are scratch only. */
+    private static final class LayoutProbe implements BlockIO {
+        private final int sector;
+        private final long blocks;
+        LayoutProbe(BlockIO device) { sector = device.blockSize(); blocks = device.totalBlocks(); }
+        public long totalBlocks() { return blocks; }
+        public int blockSize() { return sector; }
+        public String displayName() { return "ISO preflight"; }
+        public void close() {}
+        public void sync() {}
+        public void read(long lba, byte[] data, int offset, int count) {
+            java.util.Arrays.fill(data, offset, offset + count, (byte) 0);
+        }
+        public void write(long lba, byte[] data, int offset, int count) throws IOException {
+            if (count < 0 || count % sector != 0 || lba < 0 || lba > blocks - count / sector)
+                throw new IOException("ISO allocation exceeds drive");
         }
     }
 
@@ -319,23 +388,19 @@ public class FlashEngine {
         return sb.toString().getBytes("UTF-8");
     }
 
-    private static final java.util.Map<String, byte[]> patchedCache =
-            new java.util.HashMap<String, byte[]>();
+    private static final class Patched extends java.io.ByteArrayInputStream {
+        Patched(byte[] data) { super(data); }
+    }
 
     private static InputStream entryStream(Iso9660.Source src, Iso9660.Entry e,
                                            Options opt) throws Exception {
+        if (e instanceof WimSplit.Part) return ((WimSplit.Part) e).open(src);
         byte[] patched = patchedConfig(src, e, opt);
-        if (patched != null) {
-            patchedCache.put(e.path, patched);
-            return new java.io.ByteArrayInputStream(patched);
-        }
-        patchedCache.remove(e.path);
-        return Iso9660.openEntry(src, e);
+        return patched == null ? Iso9660.openEntry(src, e) : new Patched(patched);
     }
 
     private static long entrySize(Iso9660.Entry e, Options opt, InputStream in) {
-        byte[] patched = patchedCache.get(e.path);
-        return patched != null ? patched.length : e.size;
+        return in instanceof Patched ? ((Patched) in).available() : e.size;
     }
 
     private static void writePersistence(BlockIO io, long startSector,
@@ -362,6 +427,14 @@ public class FlashEngine {
     }
 
     public static void format(BlockIO io, Options opt, Progress prog) throws Exception {
+        checkedCapacity(io);
+        if (io.totalBlocks() < Fat32.PART_START + 65536 + 34)
+            throw new IOException("drive too small");
+        checkCancelled(prog);
+        if ("NTFS".equalsIgnoreCase(opt.fs)) {
+            NtfsSetup.format(io, opt, prog);
+            return;
+        }
         if (!opt.quickFormat) zeroWholeDrive(io, prog);
         if ("exFAT".equalsIgnoreCase(opt.fs)) {
             ExFat.format(io, opt.gpt, opt.label, opt.clusterKb, prog);

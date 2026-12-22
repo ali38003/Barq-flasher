@@ -36,8 +36,9 @@ mkdir -p "$BUILD/libclasses"
 cd "$BUILD/libclasses"
 jar xf "$PROJ/libs/commons-compress.jar"
 jar xf "$PROJ/libs/xz.jar"
-rm -rf org/apache/commons/compress/archivers/{ar,arj,cpio,dump,jar,sevenz,zip} \
-       org/apache/commons/compress/compressors/{deflate,deflate64,gzip,pack200,snappy,zstandard,lz77support} \
+# TAR relies on ZIP filename codecs. LZ4 needs the shared LZ77 input classes.
+rm -rf org/apache/commons/compress/archivers/{ar,arj,cpio,dump,jar,sevenz} \
+       org/apache/commons/compress/compressors/{deflate,deflate64,gzip,pack200,snappy,zstandard} \
        org/apache/commons/compress/harmony \
        META-INF module-info.class
 cd "$PROJ"

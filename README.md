@@ -78,8 +78,7 @@ never commit it). The APK is written to `out/barq-flasher.apk`.
 ## Honest limitations
 
 - Windows boots **UEFI only** here; legacy BIOS Windows boot is not guaranteed.
-  If the ISO contains a file over 4 GB (`install.wim`), FAT32 cannot hold it —
-  use an image with `install.esd`, or exFAT mode where supported.
+  Standard non-solid MSWIM 1.13 sources/install.wim files over the FAT32 limit are split into SWM parts. Use the optional FAT32 + NTFS mode for a single large Windows install.wim or install.esd file.
 - Persistence is practically assured only for the **Ubuntu family**
   (`casper-rw`) and **Debian/Kodachi family** (`persistence.conf`).
 - **Encrypted persistence does not boot directly** — decrypt it in the app
@@ -170,8 +169,7 @@ export ANDROID_SDK=/path/to/android-sdk
 
 ## حدود صريحة
 
-- ويندوز يقلع **UEFI فقط** هنا، وملف أكبر من 4GB (`install.wim`) لا يقبله
-  FAT32 — استخدم صورة فيها `install.esd`.
+- ويندوز يتطلب UEFI. يقسم برق ملف install.wim الكبير تلقائيًا عند النسخ إلى FAT32 للصور القياسية غير الصلبة MSWIM 1.13. يدعم قراءة UDF البصري ضمن القيود أدناه.
 - الحفظ مضمون عمليًا لعائلتي **Ubuntu** و**Debian/Kodachi** فقط.
 - **الحفظ المشفر لا يقلع مباشرة** — فك تشفيره من التطبيق أول، ونسيان
   الرقم يعني فقدان البيانات.
@@ -184,3 +182,36 @@ export ANDROID_SDK=/path/to/android-sdk
 وضع متعدد الإقلاع يضمّن ملفات إقلاع **Ventoy 1.1.19** بدون تعديل، وهو
 برنامج حر بترخيص **GNU GPL v3.0** (المصدر: https://github.com/ventoy/Ventoy).
 انظر `assets/ventoy/NOTICE.txt`. كل شيء على الجهاز، لا خوادم ولا تتبع.
+
+## Flash integrity and tests
+
+Single-image RAW reads and hashes the decoded source before writing. Resume checks the device identifier, source digest and written prefix. Drives without serial numbers may require restarting after reconnect. Old checkpoints without this information are discarded. ISO extraction repeats the allocation and file reads on a discard-only device before writing. These checks add a read pass. With verification enabled the ISO path reads the actual files back and checks sizes and SHA-256, including generated SWM parts and patched configurations. Verification does not establish firmware bootability.
+
+With the two jars described above under libs/ and a JDK 17 shell, run the following commands from the repository root. All tests below operate on simulated media.
+
+~~~bash
+set -e
+mkdir -p build/tests
+cp="libs/commons-compress.jar:libs/xz.jar"
+javac --release 8 -encoding UTF-8 -cp "$cp" -d build/tests $(grep -L '^import android\.' src/com/ali/flasher/*.java) test/*.java
+for t in com.ali.flasher.UdfTest com.ali.flasher.BootInspectorTest test.NtfsReaderTest com.ali.flasher.NtfsVolumeTest com.ali.flasher.NtfsSetupTest test.PartitionTest test.FlashSafetyTest test.SwmPreflightTest test.MultiSizeTest com.ali.flasher.IsoVerifierTest com.ali.flasher.IsoRoundTripTest com.ali.flasher.WimSplitTest
+do
+  java -cp "build/tests:$cp" "$t"
+done
+~~~
+
+## Optical images, NTFS and EFI
+
+- Selecting an uncompressed image reads the UDF tree in preference to an ISO9660 bridge. Tested with 2048-byte optical UDF 1.02 and 2.01, one physical type-1 partition and the anchor at sector 256. Virtual maps, metadata partitions and sparse files are unsupported.
+- Image details report the local PE/COFF and Authenticode result for exposed EFI files under EFI/ and bootmgr.efi. The primary embedded SHA-256/RSA signature is checked against its signer and image digest. Device trust stores, timestamps, nested signatures and revocation lists are outside this check. Unsupported or malformed files are counted as inconclusive. An explicit digest or RSA mismatch stops file extraction. Raw disk writes are not gated by this check. Inspection is bounded to 128 loaders, 32 MiB each and 128 MiB overall.
+- At the final Windows confirmation select FAT32 + NTFS for an EFI image containing sources/boot.wim and exactly one sources/install.wim or sources/install.esd. The first partition holds boot files. The second holds the install image. The separate restore workflow can create a blank NTFS data volume. These modes use 512-byte sectors, a 128 MiB to 1 TiB NTFS partition, 4 KiB clusters and no Linux persistence. This is a dedicated formatter and Windows media path. General editing of existing NTFS filesystems is outside its scope.
+- The Java tests use simulated drives. The optional host test below uses a large file in a fresh directory under the specified output folder and preserves it for independent inspection. Allow at least 6 GiB free. See [template generation and license](tools/NTFS_TEMPLATES.md).
+
+~~~bash
+mkdir -p build/fixtures
+java -cp "build/tests:$cp" com.ali.flasher.NtfsVolumeTest build/fixtures --large
+~~~
+
+### طريقة الاستخدام
+
+عند اختيار صورة غير مضغوطة تظهر نتيجة قراءة UDF أو ISO9660 وفحص محمّلات EFI الظاهرة. التحقق محلي لتوقيع SHA-256 مع RSA ولا يفحص ثقة الجهاز أو الإلغاء. عند التأكيد الأخير لويندوز اختر FAT32 + NTFS لتخصيص قسم للإقلاع وآخر لملف التثبيت. خيار NTFS المنفرد متاح عند استعادة الفلاشة للتخزين. كلا المسارين يمسحان محتوى الفلاشة بعد التأكيد. لا تشمل الاختبارات الحالية إقلاع جهاز فعلي أو تثبيت ويندوز.

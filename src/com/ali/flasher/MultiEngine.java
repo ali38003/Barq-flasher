@@ -47,6 +47,81 @@ public class MultiEngine {
 
     private static final long VTOY_SECTORS = 65536; // 32 MiB
 
+    static final class Plan {
+        final List<String> names = new ArrayList<String>();
+        final List<Long> sizes = new ArrayList<Long>();
+        long total;
+    }
+
+    static void checkCancelled(Progress prog) throws IOException {
+        if (prog != null && prog.isCancelled()) throw new IOException("cancelled");
+    }
+
+    // Count the actual bytes after decompression before either writer can mutate the drive.
+    static Plan plan(List<Item> items, List<String> existing, long free, long cluster,
+                     boolean fat32, Progress prog) throws IOException {
+        if (items == null || items.isEmpty()) throw new IOException("no images selected");
+        Plan plan = new Plan();
+        List<String> names = new ArrayList<String>(existing);
+        byte[] buf = new byte[256 * 1024];
+        for (Item item : items) {
+            checkCancelled(prog);
+            if (item.persistenceBytes < 0 || item.persistenceBytes > free)
+                throw new IOException("invalid persistence size");
+            if (item.persistenceBytes > 0) {
+                // Ext2Image has a 32 MiB minimum and whole 4 KiB blocks.
+                long bytes = Math.max(32L << 20, item.persistenceBytes / 4096 * 4096);
+                if (item.encryptPersistence) {
+                    if (item.pin == null || item.pin.length == 0)
+                        throw new IOException("Encrypted persistence needs a PIN");
+                    bytes = Math.addExact(bytes, Crypto.HEADER_SIZE + 16L);
+                }
+                free = reserve(free, bytes, cluster, fat32, item.fileName);
+                plan.total += bytes;
+            }
+            Streams.Opened opened = Streams.openImage(item.src);
+            long count = 0;
+            try (InputStream in = opened.in) {
+                if (opened.innerSize > 0)
+                    reserve(free, opened.innerSize, cluster, fat32, item.fileName);
+                while (true) {
+                    checkCancelled(prog);
+                    int n = in.read(buf);
+                    if (n < 0) break;
+                    if (n == 0) throw new IOException("source stalled");
+                    if (n > free - count) throw new IOException("image exceeds available space");
+                    count += n;
+                    if (fat32 && count > 0xffffffffL)
+                        reserve(free, count, cluster, true, item.fileName);
+                    if (prog != null) prog.onProgress("multi|" + item.fileName, count, opened.innerSize);
+                }
+            }
+            if (count == 0 || (opened.innerSize >= 0 && opened.innerSize != count))
+                throw new IOException("empty image or incorrect length: " + item.fileName);
+            free = reserve(free, count, cluster, fat32, item.fileName);
+            String name = sanitize(item.fileName);
+            if (opened.compression != null) name = stripCompressionExt(name);
+            name = uniqueName(name, names);
+            names.add(name);
+            plan.names.add(name);
+            plan.sizes.add(count);
+            plan.total += count;
+        }
+        checkCancelled(prog);
+        return plan;
+    }
+
+    private static long reserve(long free, long size, long cluster, boolean fat32,
+                                String name) throws IOException {
+        if (fat32 && size > 0xffffffffL) throw new IOException(S.t(
+                "حجم الملف أكبر من حد FAT32، اختر exFAT: " + name,
+                "File too large for FAT32, choose exFAT: " + name));
+        long padding = (cluster - size % cluster) % cluster;
+        if (size > free || padding > free - size) throw new IOException(S.t(
+                "المساحة الحرة على الفلاشة لا تكفي", "Not enough free space on the drive"));
+        return free - size - padding;
+    }
+
     private interface DataWriter {
         void ensureDir(String dir) throws Exception;
         void addFile(String dir, String name, long size, InputStream in,
@@ -80,29 +155,24 @@ public class MultiEngine {
             throw new IOException(S.t("الفلاشة صغيرة على الوضع المتعدد",
                     "Drive too small for multi-boot"));
 
-        // Plan sizes (decompressed image sizes when known).
         long[] overall = new long[1];
-        long overallTotal = VTOY_SECTORS * 512L + 1024 * 1024;
-        List<String> names = new ArrayList<String>();
-        for (Item it : items) {
-            overallTotal += Math.max(0, it.fileSize);
-            overallTotal += it.persistenceBytes;
-            names.add(uniqueName(sanitize(it.fileName), names));
+        long overhead = VTOY_SECTORS * 512L + 1024 * 1024;
+        long capacity = Math.multiplyExact(p1Sectors, 512L);
+        // Include allocation-table growth on large drives with small clusters.
+        long gib = capacity >> 30;
+        long cluster = opt.clusterKb * 1024L;
+        if (cluster <= 0) {
+            if (fat32) cluster = gib <= 2 ? 2048 : gib <= 8 ? 4096
+                    : gib <= 16 ? 8192 : gib <= 32 ? 16384 : 32768;
+            else cluster = gib <= 4 ? 4096 : 65536;
         }
-        if (overallTotal > p1Sectors * 512L)
-            throw new IOException(S.t("المجموع أكبر من سعة الفلاشة",
-                    "Total exceeds drive capacity"));
-
         if (fat32) {
-            for (Item it : items) {
-                if (it.fileSize >= 0xFFFFFFFFL || it.persistenceBytes >= 0xFFFFFFFFL)
-                    throw new IOException(S.t(
-                            "FAT32 لا يقبل ملفًا أو مساحة حفظ 4GB فأكثر: " + it.fileName
-                            + " — اختر exFAT أو صغّر الحفظ",
-                            "FAT32 cannot hold a file/persistence of 4GB+: " + it.fileName
-                            + " — choose exFAT or shrink persistence"));
-            }
+            while (cluster > 512 && capacity / cluster < 65525) cluster /= 2;
         }
+        long metadata = Math.max(overhead, (capacity / cluster) * (fat32 ? 8 : 5) + (1L << 20));
+        Plan plan = plan(items, new ArrayList<String>(), capacity - metadata, cluster, fat32, prog);
+        long overallTotal = overhead + plan.total;
+
         if (!opt.quickFormat) zeroRangeProgress(io, p1Start, p1Sectors, prog);
         final DataWriter writer;
         if (fat32) {
@@ -150,16 +220,12 @@ public class MultiEngine {
 
         for (int i = 0; i < items.size(); i++) {
             Item it = items.get(i);
-            String name = names.get(i);
-            Streams.Opened opened = Streams.openImage(it.src);
-            String outName = name;
-            if (opened.compression != null) outName = stripCompressionExt(name);
-            long size = opened.innerSize > 0 ? opened.innerSize : it.fileSize;
-            if (size <= 0) { opened.in.close(); throw new IOException("unknown size: " + name); }
-            try {
-                writer.addFile("", outName, size, opened.in, prog, overall, overallTotal);
-            } finally {
-                opened.in.close();
+            String outName = plan.names.get(i);
+            checkCancelled(prog);
+            try (InputStream in = Streams.openImage(it.src).in) {
+                checkCancelled(prog);
+                writer.addFile("", outName, plan.sizes.get(i), in, prog, overall, overallTotal);
+                if (in.read() != -1) throw new IOException("image grew during copy: " + outName);
             }
             if (it.persistenceBytes > 0) {
                 writer.ensureDir("persistence");
@@ -299,18 +365,19 @@ public class MultiEngine {
         mbr[510] = 0x55; mbr[511] = (byte) 0xAA;
         io.write(0, mbr, 0, 512);
 
-        byte[] header = gptHeader(1, total - 1, 2, total, entrySectors, entriesCrc);
+        byte[] diskGuid = Fat32.guid(java.util.UUID.randomUUID().toString());
+        byte[] header = gptHeader(1, total - 1, 2, total, entrySectors, entriesCrc, diskGuid);
         io.write(1, header, 0, 512);
         io.write(2, entries, 0, entries.length);
         long backupEntriesLba = total - 1 - entrySectors;
         byte[] backup = gptHeader(total - 1, 1, backupEntriesLba, total,
-                entrySectors, entriesCrc);
+                entrySectors, entriesCrc, diskGuid);
         io.write(backupEntriesLba, entries, 0, entries.length);
         io.write(total - 1, backup, 0, 512);
     }
 
     private static byte[] gptHeader(long myLba, long altLba, long entriesLba,
-                                    long total, int entrySectors, long entriesCrc) {
+                                    long total, int entrySectors, long entriesCrc, byte[] diskGuid) {
         byte[] h = new byte[512];
         Fat32.pStr(h, 0, "EFI PART", 8);
         Fat32.p32(h, 8, 0x00010000);
@@ -319,7 +386,7 @@ public class MultiEngine {
         Fat32.p64(h, 32, altLba);
         Fat32.p64(h, 40, 2 + entrySectors);
         Fat32.p64(h, 48, total - 2 - entrySectors);
-        System.arraycopy(Fat32.guid(java.util.UUID.randomUUID().toString()), 0, h, 56, 16);
+        System.arraycopy(diskGuid, 0, h, 56, diskGuid.length);
         Fat32.p64(h, 72, entriesLba);
         Fat32.p32(h, 80, 128);
         Fat32.p32(h, 84, 128);
@@ -377,10 +444,15 @@ public class MultiEngine {
         return n.length() > 100 ? n.substring(n.length() - 100) : n;
     }
 
+    private static boolean containsName(List<String> names, String candidate) {
+        for (String name : names) if (name.equalsIgnoreCase(candidate)) return true;
+        return false;
+    }
+
     static String uniqueName(String name, List<String> existing) {
         String candidate = name;
         int i = 2;
-        while (existing.contains(candidate)) {
+        while (containsName(existing, candidate)) {
             int dot = name.lastIndexOf('.');
             candidate = dot > 0 ? name.substring(0, dot) + "-" + i + name.substring(dot)
                     : name + "-" + i;

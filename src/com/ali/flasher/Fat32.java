@@ -73,6 +73,7 @@ public class Fat32 {
             io.write(0, mbr, 0, bps);
             // wipe old GPT header location
             io.write(1, zero, 0, bps);
+            io.write(total - 1, zero, 0, bps);
         } else {
             // Protective MBR
             byte[] mbr = new byte[bps];
@@ -102,13 +103,14 @@ public class Fat32 {
             crc.update(entries, 0, 128 * 128);
             long entriesCrc = crc.getValue();
 
+            byte[] diskGuid = guid(UUID.randomUUID().toString());
             byte[] header = gptHeader(bps, 1, total - 1, 2, total, partStart, partEnd,
-                    entrySectors, entriesCrc);
+                    entrySectors, entriesCrc, diskGuid);
             io.write(1, header, 0, bps);
             io.write(2, entries, 0, entries.length);
             long backupEntriesLba = total - 1 - entrySectors;
             byte[] backupHeader = gptHeader(bps, total - 1, 1, backupEntriesLba, total,
-                    partStart, partEnd, entrySectors, entriesCrc);
+                    partStart, partEnd, entrySectors, entriesCrc, diskGuid);
             io.write(backupEntriesLba, entries, 0, entries.length);
             io.write(total - 1, backupHeader, 0, bps);
         }
@@ -117,7 +119,7 @@ public class Fat32 {
 
     private static byte[] gptHeader(int bps, long myLba, long altLba, long entriesLba,
                                     long total, long partStart, long partEnd,
-                                    int entrySectors, long entriesCrc) {
+                                    int entrySectors, long entriesCrc, byte[] diskGuid) {
         byte[] h = new byte[bps];
         pStr(h, 0, "EFI PART", 8);
         p32(h, 8, 0x00010000);      // revision 1.0
@@ -126,7 +128,7 @@ public class Fat32 {
         p64(h, 32, altLba);
         p64(h, 40, 2 + entrySectors);           // first usable
         p64(h, 48, total - 2 - entrySectors);   // last usable
-        System.arraycopy(guid(UUID.randomUUID().toString()), 0, h, 56, 16);
+        System.arraycopy(diskGuid, 0, h, 56, 16);
         p64(h, 72, entriesLba);
         p32(h, 80, 128);            // number of entries
         p32(h, 84, 128);            // entry size
@@ -155,6 +157,11 @@ public class Fat32 {
     public static long[] writeTwoPartitionTable(BlockIO io, boolean gpt,
             int mbrType1, String name1, String name2, long p2Sectors)
             throws IOException {
+        return writeTwoPartitionTable(io, gpt, mbrType1, name1, name2, p2Sectors, false);
+    }
+
+    static long[] writeTwoPartitionTable(BlockIO io, boolean gpt, int mbrType1,
+            String name1, String name2, long p2Sectors, boolean ntfs) throws IOException {
         int bps = io.blockSize();
         long total = io.totalBlocks();
         long p1Start = PART_START;
@@ -176,7 +183,7 @@ public class Fat32 {
             p32(mbr, e + 12, Math.min(p1Sectors, 0xFFFFFFFFL));
             e = 462;
             mbr[e + 1] = 0x00; mbr[e + 2] = 0x02; mbr[e + 3] = 0x00;
-            mbr[e + 4] = (byte) 0x83; // Linux
+            mbr[e + 4] = (byte) (ntfs ? 7 : 0x83);
             mbr[e + 5] = (byte) 0xFE; mbr[e + 6] = (byte) 0xFF; mbr[e + 7] = (byte) 0xFF;
             p32(mbr, e + 8, p2Start);
             p32(mbr, e + 12, Math.min(p2Sectors, 0xFFFFFFFFL));
@@ -184,6 +191,7 @@ public class Fat32 {
             mbr[510] = 0x55; mbr[511] = (byte) 0xAA;
             io.write(0, mbr, 0, bps);
             io.write(1, zero, 0, bps);
+            io.write(total - 1, zero, 0, bps);
         } else {
             byte[] mbr = new byte[bps];
             mbr[446 + 4] = (byte) 0xEE;
@@ -205,8 +213,8 @@ public class Fat32 {
             String n1 = name1 == null ? "ALI" : name1;
             for (int i = 0; i < Math.min(n1.length(), 36); i++)
                 p16(entries, 56 + i * 2, n1.charAt(i));
-            // p2 Linux filesystem
-            System.arraycopy(guid("0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
+            // p2 NTFS data or Linux persistence
+            System.arraycopy(guid(ntfs ? "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" : "0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
                     0, entries, 128, 16);
             System.arraycopy(guid(UUID.randomUUID().toString()), 0, entries, 144, 16);
             p64(entries, 160, p2Start);
@@ -214,13 +222,14 @@ public class Fat32 {
             String n2 = name2 == null ? "persistence" : name2;
             for (int i = 0; i < Math.min(n2.length(), 36); i++)
                 p16(entries, 184 + i * 2, n2.charAt(i));
+            byte[] diskGuid = guid(UUID.randomUUID().toString());
             byte[] header = gptHeader(bps, 1, total - 1, 2, total, p1Start,
-                    usableEnd, entrySectors, entriesCrc(entries));
+                    usableEnd, entrySectors, entriesCrc(entries), diskGuid);
             io.write(1, header, 0, bps);
             io.write(2, entries, 0, entries.length);
             long backupEntriesLba = total - 1 - entrySectors;
             byte[] backup = gptHeader(bps, total - 1, 1, backupEntriesLba, total,
-                    p1Start, usableEnd, entrySectors, entriesCrc(entries));
+                    p1Start, usableEnd, entrySectors, entriesCrc(entries), diskGuid);
             io.write(backupEntriesLba, entries, 0, entries.length);
             io.write(total - 1, backup, 0, bps);
         }
